@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { assertPropertyValue } from './devices.js';
 import { decodeConditions, describeCondition, wireCondition } from './conditions.js';
 import { geekSchemas, geekTools } from './geek.js';
+import { applySettings, editDifferences, readSettings, settingsDifferences, settingsSchema } from './manual-settings.js';
 import { compareWith, describePlan, section } from './scene-review.js';
 import { readBack, unconfirmed, writeOnce } from './write-confirmation.js';
 
@@ -49,16 +50,28 @@ const automation = {
   }, []),
 };
 
-const manualInput = object(definition, ['homeId','name','actions']);
+const manualInput = object({ ...definition, settings: settingsSchema }, ['homeId','name','actions']);
 const automaticInput = object(automation, ['homeId','name','actions','trigger']);
+const updateInput = {
+  ...object({
+    homeId: id, sceneId: { type: 'string', pattern: '^[1-9][0-9]*$' },
+    name: { ...id, description: 'scene.get 返回的原名称。' },
+    version: { ...id, description: 'scene.get 返回的当前版本，场景发生变化时需重新核对。' },
+    newName: { ...name, description: '仅在改名时提供新名称。' },
+    settings: settingsSchema,
+  }, ['homeId','sceneId','name','version']),
+  minProperties: 5,
+};
 
 export const sceneSchemas = {
   'scene.list': tool('List manual scenes, automations and voice scenes in this home.', object({ homeId: id })),
-  'scene.get': tool('读取所选米家场景的名称、启用状态、触发器、条件、动作和生效时间。', object({ homeId: id, sceneId: id })),
+  'scene.get': tool('读取场景规则和启用状态。可编辑的手动场景另返回 settings 和 version，供 scene.update 使用。', object({ homeId: id, sceneId: id })),
+  'scene.update.preview': tool('只读预览现有手动场景的属性变更。参数与 scene.update 相同。', updateInput),
+  'scene.update': tool('按原 ID 修改手动场景名称、全屋和房间页、小爱别名、执行结果通知或图标。先用 scene.get 读取原名称和版本，提供 newName 或 settings，保存后回读。', updateInput),
   'scene.cards': tool('读取设备可用的触发、状态条件和动作卡，返回创建规则所需的 cardId。', object({ homeId: id, did: id })),
-  'scene.preview': tool('只读预览手动场景的设备、动作、延时和重复项。参数与 scene.create 相同。', manualInput),
+  'scene.preview': tool('只读预览手动场景的设置、设备、动作、延时和重复项。参数与 scene.create 相同。', manualInput),
   'automation.preview': tool('只读预览自动化的触发、条件、动作、否则分支、生效时段和重复项。参数与 automation.create 相同。', automaticInput),
-  'scene.create': tool('创建手动场景并回读配置。遇到重复项时停止，未确认时请用 scene.get 核对。', manualInput),
+  'scene.create': tool('创建手动场景并回读配置，可设置显示位置、小爱别名、通知和图标。遇到重复项时停止，未确认时请用 scene.get 核对。', manualInput),
   'automation.create': tool('创建定时或设备触发的自动化并回读配置。支持组合条件、否则动作及生效时段，遇到重复项时停止。', automaticInput),
   'scene.run': tool('Run a manual scene by its ID in the selected home.', object({ homeId: id, sceneId: id })),
   ...geekSchemas,
@@ -67,7 +80,7 @@ export const sceneSchemas = {
 async function resolveHome(account, homeId) {
   const matches = (await account.client.listHomes()).filter(home => home.id === homeId);
   if (matches.length !== 1 || matches[0].uid == null) throw new Error('Select one home from home.list.');
-  return { homeId, ownerUid: String(matches[0].uid) };
+  return { homeId, ownerUid: String(matches[0].uid), rooms: matches[0].roomlist };
 }
 
 async function listScenes(account, home) {
@@ -108,7 +121,7 @@ function behavior(value) {
   const visible = {};
   for (const [key, raw] of Object.entries(value)) {
     if (!behaviorKeys.has(key)) continue;
-    visible[key] = behavior(key.endsWith('_json') || ['value','filter','extra'].includes(key) ? section(raw) : raw);
+    visible[key] = behavior(key.endsWith('_json') || ['value','filter','extra','voice_alias'].includes(key) ? section(raw) : raw);
   }
   return visible;
 }
@@ -131,12 +144,24 @@ async function definitions(account, home) {
   return byId;
 }
 
-async function getScene(account, { homeId, sceneId }) {
-  const home = await resolveHome(account, homeId);
-  const matches = (await listScenes(account, home)).filter(s => s.sceneId === sceneId);
+async function readScene(account, home, sceneId) {
+  const scenes = await listScenes(account, home);
+  const matches = scenes.filter(s => s.sceneId === sceneId);
   if (matches.length !== 1) throw new Error('Select a unique scene from scene.list in this home.');
   const row = (await definitions(account, home)).get(sceneId);
   if (!row) throw new Error('Scene definition unavailable in the selected home.');
+  const [summary] = matches;
+  const settings = summary.kind === 'manual' ? readSettings(row) : null;
+  const actions = settings && section(row.scene_action)?.actions;
+  const editable = Array.isArray(actions) && actions.length > 0 && /^[1-9]\d*$/.test(sceneId) && row.name === summary.name &&
+    (row.owner_uid == null || String(row.owner_uid) === home.ownerUid);
+  const version = editable ? createHash('sha256').update(JSON.stringify([home.homeId, home.ownerUid, row])).digest('base64url') : undefined;
+  return { scenes, summary, row, settings, version };
+}
+
+async function getScene(account, { homeId, sceneId }) {
+  const home = await resolveHome(account, homeId);
+  const { summary, row, settings, version } = await readScene(account, home, sceneId);
   const definition = {};
   for (const key of ['scene_trigger','scene_condition','scene_action','scene_else_action','timewindow']) {
     if (row[key] != null && row[key] !== '') {
@@ -145,7 +170,8 @@ async function getScene(account, { homeId, sceneId }) {
       definition[key] = behavior(parsed);
     }
   }
-  return { ...matches[0], ...(row.enable != null ? { enabled: row.enable === true || row.enable === 1 || row.enable === '1' } : {}), definition };
+  return { ...summary, ...(settings ? { settings, version } : {}),
+    ...(row.enable != null ? { enabled: row.enable === true || row.enable === 1 || row.enable === '1' } : {}), definition };
 }
 
 function applies(card, device) {
@@ -386,6 +412,7 @@ async function findDuplicates(account, { home, scenes, kind, body, compare }) {
 
 async function prepareScene(account, args, automatic) {
   const home = await resolveHome(account, args.homeId);
+  if (automatic && args.settings !== undefined) throw new Error('仅手动场景支持 settings。');
   if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 100 ||
       !Array.isArray(args.actions) || !args.actions.length || args.actions.length > 64 || automatic !== Boolean(args.trigger)) {
     throw new Error('Invalid scene name, trigger or actions.');
@@ -412,7 +439,7 @@ async function prepareScene(account, args, automatic) {
     if (!card) throw new Error('状态条件卡已变化，请重新读取 scene.cards。');
     return wireCondition(card, catalogue.device, ref, i);
   });
-  const body = {
+  const base = {
     scene_id: '0', home_id: home.homeId, owner_uid: home.ownerUid, name, type: 0, local_dev: '',
     enable: true, enable_push: false, common_use: false, sub_usIds: [], no_record_log: false, parent_usId: '0',
     scene_id_v1: '0', room_id: '0', common_used_roomIds: [], tags: {}, extra: null, icon_url: '', enable_consist: false,
@@ -421,19 +448,27 @@ async function prepareScene(account, args, automatic) {
     scene_else_action: args.elseActions ? actionGroup(args.elseActions) : null, scene_action: actionGroup(args.actions),
     timewindow: timeWindow(args.activeWindow, timeZone),
   };
+  const body = args.settings ? applySettings(base, args.settings, home) : base;
   const kind = automatic ? 'automation' : 'manual';
-  const plan = { home, kind, body, catalogs, scenes, compare: compareWith(body) };
+  const settings = args.settings ? readSettings(body) : undefined;
+  const plan = { home, kind, body, catalogs, scenes, settings, compare: compareWith(body) };
   return { ...plan, duplicates: await findDuplicates(account, plan) };
 }
 
-async function submitScene(account, { home, kind, body, scenes, duplicates, compare }) {
+async function sendEdit(account, home, body) {
+  const uid = await account.getActorUid();
+  if (!uid) throw new Error('Account identity unavailable. Sign in again.');
+  return writeOnce(() => account.transport.request(service + 'Edit', {
+    ...body, home_id: home.homeId, owner_uid: home.ownerUid, uid,
+  }, { mutation: true }));
+}
+
+async function submitScene(account, { home, kind, body, scenes, duplicates, compare, settings }) {
   if (duplicates.length) {
     throw Object.assign(new Error('A scene with this name or behavior already exists. Inspect it with scene.get.'),
       { code: 'DUPLICATE_SCENE', duplicates });
   }
-  const uid = await account.getActorUid();
-  if (!uid) throw new Error('Account identity unavailable. Sign in again.');
-  const ack = await writeOnce(() => account.transport.request(service + 'Edit', { ...body, uid }, { mutation: true }));
+  const ack = await sendEdit(account, home, body);
   const id = ack?.scene_id ?? ack?.data?.scene_id;
   const ackId = sceneIdentity(id) && /^[1-9]\d*$/.test(String(id)) ? String(id) : undefined;
   const { name } = body;
@@ -451,6 +486,7 @@ async function submitScene(account, { home, kind, body, scenes, duplicates, comp
     const row = (await definitions(account, home)).get(sceneId);
     if (!row) return;
     differences = compare(row);
+    if (settings) differences.push(...settingsDifferences(settings, readSettings(row)));
     if (summary.kind !== kind) differences.push('kind');
     if (summary.name !== name || (row.name != null && row.name !== name)) differences.push('name');
     if (![true, 1, '1'].includes(row.enable)) differences.push('enabled');
@@ -465,22 +501,69 @@ async function submitScene(account, { home, kind, body, scenes, duplicates, comp
   throw unconfirmed('未能确认场景创建结果，请用 scene.list 和 scene.get 核对，勿重复创建。');
 }
 
+async function updateScene(account, args, preview) {
+  const { homeId, sceneId, name, version } = args;
+  const home = await resolveHome(account, homeId);
+  const current = await readScene(account, home, sceneId);
+  if (!current.version || version !== current.version || current.summary.name !== name) {
+    throw Object.assign(new Error('手动场景已变化或无法安全编辑，请用 scene.get 重新核对。'), { code: 'SCENE_SETTINGS_CHANGED' });
+  }
+  const edited = applySettings(current.row, args.settings ?? {}, home);
+  if (args.newName !== undefined) {
+    edited.name = args.newName.trim();
+    if (!edited.name) throw new Error('场景名称不能为空。');
+    if (edited.name !== name) {
+      const duplicates = current.scenes.filter(s => s.sceneId !== sceneId && s.name.trim().normalize() === edited.name.normalize());
+      if (duplicates.length) throw Object.assign(new Error('已有同名场景。'), { code: 'DUPLICATE_SCENE', duplicates });
+    }
+  }
+  const settings = readSettings(edited);
+  const changes = settingsDifferences(settings, current.settings);
+  if (edited.name !== name) changes.push('name');
+  const target = { homeId, sceneId, kind: 'manual', name: edited.name };
+  if (preview) return { ...target, status: 'preview', before: { name, settings: current.settings }, settings, changes };
+  if (!changes.length) return { ...target, status: 'confirmed', confirmed: true, changed: false, settings, version };
+
+  const ack = await sendEdit(account, home, edited);
+  const ackId = ack?.scene_id ?? ack?.data?.scene_id;
+  let differences = [];
+  const saved = await readBack(async () => {
+    const after = await readScene(account, home, sceneId);
+    differences = [...settingsDifferences(settings, after.settings), ...editDifferences(edited, after.row)];
+    if (after.summary.kind !== 'manual') differences.push('kind');
+    if (after.summary.name !== edited.name && !differences.includes('name')) differences.push('name');
+    if (ackId != null && String(ackId) !== sceneId) differences.push('sceneId');
+    if (after.version && !differences.length) return after;
+  });
+  if (saved) return { ...target, status: 'confirmed', confirmed: true, changed: true, readback: 'matched',
+    settings: saved.settings, version: saved.version };
+  if (ack == null) throw unconfirmed('未能确认修改结果，请用 scene.get 核对原场景，勿重复修改。');
+  return { ...target, status: 'accepted', confirmed: false, readback: differences.length ? 'mismatch' : 'unavailable',
+    differences, message: '尚未确认修改结果，请用 scene.get 核对原场景，勿重复修改。' };
+}
+
 // Concurrent MCP calls must not both pass the same preflight before Edit.
-const creating = new Set();
-async function createScene(account, args, automatic) {
-  if (creating.has(args.homeId)) {
-    throw Object.assign(new Error('该家庭正在创建场景，请稍后核对 scene.list。'), { code: 'SCENE_BUSY' });
+const writing = new Set();
+async function withSceneWrite(homeId, write) {
+  if (writing.has(homeId)) {
+    throw Object.assign(new Error('该家庭正在保存场景，请稍后核对 scene.list。'), { code: 'SCENE_BUSY' });
   }
-  creating.add(args.homeId);
+  writing.add(homeId);
   try {
-    return await submitScene(account, await prepareScene(account, args, automatic));
+    return await write();
   } finally {
-    creating.delete(args.homeId);
+    writing.delete(homeId);
   }
+}
+
+function createScene(account, args, automatic) {
+  return withSceneWrite(args.homeId, async () => submitScene(account, await prepareScene(account, args, automatic)));
 }
 
 export const sceneTools = {
   'scene.get': getScene,
+  'scene.update.preview': (account, args) => updateScene(account, args, true),
+  'scene.update': (account, args) => withSceneWrite(args.homeId, () => updateScene(account, args, false)),
   'scene.list': async (account, { homeId }) => listScenes(account, await resolveHome(account, homeId)),
   'scene.cards': async (account, { homeId, did }) => {
     const { actions, triggers, conditions } = await catalogue(account, await resolveHome(account, homeId), did);

@@ -1,0 +1,109 @@
+import { isDeepStrictEqual } from 'node:util';
+import { section } from './scene-review.js';
+
+// Mi Home presets used by the delivery workbench. Never accept arbitrary URLs.
+const directory = 'https://cnbj1.fds.api.xiaomi.com/scenetemplate/user_scene/';
+const icons = new Map(Object.entries({
+  home: 'b_home', door: 'e_door', lighton: 'q_lighton', lightoff: 't_lightoff',
+  sun: 'v_sun', moon: 'p_moon', night: 's_moonover', video: 'x_video', rice: 'j_rice',
+  music: 'i_music', book: 'ze_book', curtain: 'w_curtainclose', clouds: 'za_clouds',
+  time: 'r_time', device: 'h_device', batch: 'a_batch', automation: 'm_automation', default: '',
+}).map(([key, file]) => [key, file ? directory + file + '.png' : '']));
+
+export const settingsSchema = {
+  type: 'object', minProperties: 1, additionalProperties: false,
+  description: '手动场景设置。修改时省略的字段保留原值。',
+  properties: {
+    display: {
+      type: 'object', minProperties: 1, additionalProperties: false,
+      properties: {
+        wholeHome: { type: 'boolean', description: '是否在全屋页显示，独立于具体房间。' },
+        roomIds: { type: 'array', items: { type: 'string', pattern: '^[1-9][0-9]*$' },
+          description: '替换显示的房间页，使用同一家庭 home.list 中的房间 ID，[] 清空。' },
+      },
+    },
+    aliases: { type: 'array', items: { type: 'string', minLength: 1 },
+      description: '替换全部小爱自定义语音别名，每项填唤醒词后的短语，[] 清空。' },
+    enablePush: { type: 'boolean', description: '是否开启执行结果通知。' },
+    iconKey: { type: 'string', enum: [...icons.keys()], description: '米家预设图标，default 恢复默认。' },
+  },
+};
+
+const roomSet = ids => [...new Set(ids.map(String))].sort();
+const encodeLike = (raw, value) => typeof raw === 'string' ? JSON.stringify(value) : value;
+
+function decode(raw) {
+  const value = section(raw);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('无法完整读取手动场景。');
+  return value;
+}
+
+function manualTrigger(row) {
+  const group = decode(row.scene_trigger);
+  const trigger = group.triggers?.[0];
+  if (!Array.isArray(group.triggers) || group.triggers.length !== 1 ||
+      trigger?.src !== 'user' || trigger.key !== 'user.click') throw new Error('仅支持手动点击场景。');
+  const extra = trigger.extra_json == null || trigger.extra_json === '' ? {} : decode(trigger.extra_json);
+  const voice = extra.voice_alias == null ? { use_title: 1 } : decode(extra.voice_alias);
+  const aliases = voice.alias ?? [];
+  if (!Array.isArray(aliases) || aliases.some(a => typeof a !== 'string')) throw new Error('无法完整读取语音别名。');
+  return { group, trigger, extra, voice, aliases };
+}
+
+export function readSettings(row) {
+  try {
+    const { aliases } = manualTrigger(row);
+    const ids = row.common_used_roomIds ?? [];
+    if (!Array.isArray(ids) || ids.some(id => !(typeof id === 'string' || Number.isSafeInteger(id)) || !/^[1-9]\d*$/.test(id)) ||
+        [row.common_use, row.enable_push].some(flag => flag != null && typeof flag !== 'boolean')) return null;
+    const iconKey = [...icons].find(([, url]) => url === (row.icon_url ?? ''))?.[0] ?? null;
+    return { display: { wholeHome: row.common_use === true, roomIds: roomSet(ids) },
+      aliases, enablePush: row.enable_push === true, iconKey };
+  } catch { return null; }
+}
+
+function normalizeAlias(value) {
+  const phrase = value.trim().replace(/^小爱同学[，,、。！!\s]*/u, '').trim();
+  if (!phrase || /[\u0000-\u001f]/.test(phrase)) throw new Error('请在唤醒词后填写完整短语，每项一条。');
+  return phrase;
+}
+
+export function applySettings(row, settings, home) {
+  // Without the app version and edit source the service can silently drop room pages.
+  const edited = { ...row, app_version: 19, edit_from: 1, value_format: 1 };
+  const { display, aliases, enablePush, iconKey } = settings;
+  if (display?.wholeHome !== undefined) edited.common_use = display.wholeHome;
+  if (display?.roomIds !== undefined) {
+    const ids = roomSet(display.roomIds);
+    if (ids.some(id => id === home.homeId || home.rooms?.filter(room => room.id === id).length !== 1)) {
+      throw new Error('请从 home.list 选择当前家庭的有效房间。');
+    }
+    edited.common_used_roomIds = ids;
+  }
+  if (aliases !== undefined) {
+    const { group, trigger, extra, voice } = manualTrigger(row);
+    const nextVoice = { ...voice, alias: [...new Set(aliases.map(normalizeAlias))] };
+    const nextExtra = { ...extra, voice_alias: encodeLike(extra.voice_alias, nextVoice) };
+    const nextTrigger = { ...trigger, extra_json: encodeLike(trigger.extra_json, nextExtra) };
+    edited.scene_trigger = encodeLike(row.scene_trigger, { ...group, triggers: [nextTrigger] });
+  }
+  if (enablePush !== undefined) edited.enable_push = enablePush;
+  if (iconKey !== undefined) edited.icon_url = icons.get(iconKey);
+  return edited;
+}
+
+export function settingsDifferences(expected, current) {
+  if (!current) return ['settings'];
+  return Object.keys(expected).filter(key => !isDeepStrictEqual(expected[key], current[key])).map(key => 'settings.' + key);
+}
+
+// Existing scenes can contain actions and trigger extensions outside our card catalogue.
+// Compare the full saved sections, including use_title and unknown fields.
+export function editDifferences(edited, actual) {
+  const differences = ['name','enable','enable_consist','room_id','icon_url'].filter(key => edited[key] !== actual[key]);
+  for (const key of ['scene_action','scene_else_action','scene_condition','scene_trigger','timewindow']) {
+    if (edited[key] === actual[key]) continue;
+    if (!isDeepStrictEqual(section(edited[key]), section(actual[key]))) differences.push(key);
+  }
+  return differences;
+}

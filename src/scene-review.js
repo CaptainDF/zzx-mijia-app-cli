@@ -65,7 +65,7 @@ export function compareWith(expected) {
   };
 }
 
-export function describePlan({ home, kind, body, catalogs, duplicates }, args) {
+export function describePlan({ home, kind, body, catalogs, duplicates, settings }, args) {
   const deviceInfo = did => {
     const { name, room } = catalogs.get(did).device;
     return { did, device: name, room };
@@ -94,7 +94,7 @@ export function describePlan({ home, kind, body, catalogs, duplicates }, args) {
     : [{ type: 'manual' }];
   return {
     status: 'preview', homeId: home.homeId, kind, name: body.name, timeZone: body.timewindow.time_zone,
-    triggers, conditionMode: args.conditionMode ?? 'all',
+    ...(settings ? { settings } : {}), triggers, conditionMode: args.conditionMode ?? 'all',
     conditions: (args.conditions ?? []).map(ref => event(ref, catalogs.get(ref.did).conditions.get(ref.cardId))),
     actions: body.scene_action.actions.map(action), elseActions: body.scene_else_action?.actions.map(action) ?? [],
     activeWindow: args.activeWindow ?? {}, duplicates, canCreate: duplicates.length === 0

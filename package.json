@@ -1,6 +1,6 @@
 {
   "name": "zzx-mijia-cli",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Mi Home scenes, automations and device properties for AI agents",
   "type": "module",
   "license": "GPL-3.0-or-later",

@@ -90,6 +90,37 @@ test('manual, timer and device-triggered APP scenes use fresh device cards and t
   assert.equal(writes[2].scene_trigger.triggers[0].extra_json.did, did);
 });
 
+test('manual creation previews normalized settings, verifies them and keeps duplicate detection based on behavior', async () => {
+  const { account, writes } = fixture();
+  account.client.listHomes = async () => [{ id: homeId, uid: ownerUid, roomlist: [{ id: '11' }] }];
+  const call = (name, args) => callTool(name, args, () => account);
+  const { actions: [card] } = await call('scene.cards', { homeId, did });
+  const args = { homeId, name: '回家', actions: [{ did, cardId: card.cardId }],
+    settings: { display: { wholeHome: false, roomIds: ['11','11'] }, aliases: ['小爱同学，我回来了'], enablePush: true, iconKey: 'home' } };
+  const preview = await call('scene.preview', args);
+  assert.deepEqual(preview.settings, { display: { wholeHome: false, roomIds: ['11'] }, aliases: ['我回来了'], enablePush: true, iconKey: 'home' });
+  await assert.rejects(call('automation.create', { ...args, trigger: { type: 'daily', at: '07:30' } }));
+  assert.equal(writes.length, 0);
+  const saved = await call('scene.create', args);
+  assert.equal(saved.confirmed, true);
+  assert.equal(writes[0].app_version, 19);
+  assert.equal(writes[0].edit_from, 1);
+  assert.equal(writes[0].scene_trigger.triggers[0].extra_json.voice_alias.use_title, 1);
+  assert.deepEqual((await call('scene.get', { homeId, sceneId: saved.sceneId })).settings, preview.settings);
+  await assert.rejects(call('scene.create', { ...args, name: '另一条', settings: { aliases: [] } }), { code: 'DUPLICATE_SCENE' });
+
+  const request = account.transport.request;
+  account.transport.request = async (path, ...rest) => {
+    const response = await request(path, ...rest);
+    if (path.endsWith('/GetSceneList')) response.data.scene_info_list.at(-1).common_used_roomIds = [];
+    return response;
+  };
+  const result = await call('scene.create', { ...args, name: '延时回家', actions: [{ ...args.actions[0], delaySeconds: 2 }] });
+  assert.equal(result.confirmed, false);
+  assert.deepEqual(result.differences, ['settings.display']);
+  assert.equal(writes.length, 2);
+});
+
 test('the agent combines alternative triggers, state conditions and an else branch using discovered IDs', async () => {
   const { account, writes } = fixture();
   const call = (name, args) => callTool(name, args, () => account);

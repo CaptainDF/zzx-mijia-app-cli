@@ -52,8 +52,8 @@ test('a new agent can discover the same tools via CLI and MCP and share its loca
   const tools = (await agent.listTools()).tools;
   assert.deepEqual(tools.map(t => t.name).sort(), (await command('tools')).map(t => t.name.replaceAll('.', '_')).sort());
   assert.deepEqual(tools.find(t => t.name === 'automation_create').inputSchema, (await command('tools', 'automation.create')).inputSchema);
-  for (const name of ['device_move', 'scene_preview', 'automation_preview']) {
-    assert.deepEqual(tools.find(t => t.name === name).inputSchema, (await command('tools', name.replace('_', '.'))).inputSchema);
+  for (const name of ['device_move', 'scene_preview', 'automation_preview', 'scene_update', 'scene_update_preview']) {
+    assert.deepEqual(tools.find(t => t.name === name).inputSchema, (await command('tools', name.replaceAll('_', '.'))).inputSchema);
   }
   const locked = await agent.callTool({ name: 'account_status', arguments: {} });
   assert.equal(JSON.parse(locked.content[0].text).code, 'VAULT_LOCKED');

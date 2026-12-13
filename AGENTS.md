@@ -19,6 +19,7 @@ node bin/mivibe.js call home.list '{}'
 | 控制设备、改属性或改名 | 从 `home.list`、`device.list` 找到家庭、房间和设备。读 `device.spec` 取得服务、属性和动作编号、取值及权限，再选用 `device.get`、`device.set`、`device.action` 或 `device.rename`。 |
 | 修改设备所属房间 | 从 `home.list` 选择同一家庭的目标房间，从 `device.list` 核对设备和原房间。调用 `device.move`，传入 `homeId`、`did`、`roomId` 和原房间 `fromRoomId`。默认房间用空字符串表示。 |
 | 预览或检查重复场景 | `scene.preview` 和 `automation.preview` 分别使用对应创建工具的参数，只读预览。根据 `duplicates` 中的 `sceneId` 用 `scene.get` 核对已有规则。用户仅要求预览时，到此结束。 |
+| 修改手动场景属性 | 用 `scene.list` 定位手动场景，`scene.get` 读取 `settings`、原 `name` 和 `version`。与 `homeId`、`sceneId` 一起传给 `scene.update.preview` 预览或 `scene.update` 保存。改名另传 `newName`。只传需要修改的设置，用户仅要求预览时不保存。 |
 | 编写手动场景或 App 自动化 | 用 `scene.cards` 读取设备的动作、触发和状态条件卡片。`scene.create` 创建手动场景。`automation.create` 支持定时、事件、数值阈值、组合条件、否则动作与生效时段。动作也可以引用同一家庭的手动场景。`scene.list` 可查 ID，`scene.get` 读取规则，`scene.run` 执行手动场景。 |
 | 编写极客版规则 | 从同一家庭选择兼容中枢。`geek.list`、`geek.get` 读取规则，`geek.create` 编写定时属性规则，`geek.graph.create` 接受原生规则图。参数以各工具的 schema 为准。 |
 | 给中枢开内网穿透 | 先调用 `tunnel.discover`。已登录时会从米家设备清单找中枢并读取 MIoT IP，然后验证局域网连通性；未登录或 IP 不可验证时扫描局域网。如果 `limited` 为真，说明检查范围以 `networks` 为准。列出中枢数量、IP 和 `source`，告诉用户持有公网链接的人能打开中枢登录页。即使只有一台也等用户选择。选定后调用 `tunnel.start`，把返回的 `url` 给用户。如果 `status` 是 `public_unverified`，说明隧道已连接 Cloudflare，本机尚未验证公网首页。使用 `tunnel.status` 检查，使用 `tunnel.stop` 按 `tunnelId` 关闭。MCP 对应 `tunnel_discover`、`tunnel_start`、`tunnel_status`、`tunnel_stop`。 |
@@ -26,6 +27,8 @@ node bin/mivibe.js call home.list '{}'
 例如「每天晚上十点关闭书房风扇」对应 `automation.create`。先按房间定位风扇，从 `scene.cards` 选择关闭动作，把真实 `did` 和 `cardId` 填进 `actions`。定时触发参数为 `{"type":"daily","at":"22:00"}`。发现同名设备时，通过房间或家庭消除歧义。若收到写入结果未知的回执，先读取场景、规则或设备状态，避免重复写入。
 
 创建返回 `DUPLICATE_SCENE` 时报告已有场景，避免换名重试。收到 `accepted` 且 `confirmed: false` 时用 `scene.get` 核对 ID 和 `differences` 列出的配置。确认配置并不代表已实际运行。属性写入未确认时，用 `device.get` 指定 `source: "device"` 复查。只写属性的受理回执不能证明设备已经执行。
+
+手动场景的 `settings.display.wholeHome` 和 `settings.display.roomIds` 独立控制全屋页与房间页。房间 ID 取自同一家庭的 `home.list`，不改变动作范围。`settings.aliases` 填小爱唤醒词后的短语。房间和别名数组均为整组替换，追加时先合并原值，明确要求清空时才传空数组。执行结果通知用 `settings.enablePush`，图标用 `settings.iconKey`。创建手动场景也可传 `settings`。若未返回版本或版本已变化，重新核对原场景，避免覆盖 App 修改。未确认时按原 ID 回读，勿重复写入。
 
 ## 复刻
 

@@ -10,6 +10,12 @@
 
 ## 更新内容
 
+### v0.1.4 · 手动场景属性编辑 · 2026-12-13
+
+- 可分别设置手动场景在“全屋”和各房间页的显示位置。取消“全屋”时可保留已选房间，场景动作不变。
+- 支持修改小爱语音别名、执行结果通知、米家预设图标和场景名称。创建手动场景时也能设置这些属性。
+- 支持只读预览修改。保存前核对家庭、场景 ID、原名称和版本，设置相同时跳过写入。保存后按原 ID 回读设置和动作。
+
 ### v0.1.3 · 设备管理与调试可靠性 · 2026-12-13
 
 - 本机凭证加密改为可选，默认推荐加密。已加密的凭证升级后保持加密，切换到明文保存需验证原口令。
@@ -57,6 +63,7 @@ node bin/mivibe.js login
 | 场景和自动化预览 | 预览每天晚上十点关书房灯的自动化，看看家里是否已有相同规则。 |
 | 米家 App 自动化远程查看与运行 | 查看“睡前关闭”的自动化配置，然后运行“晚安”场景。 |
 | 创建 App 自动化或场景 | 温度超过 28 度时打开书房风扇。 |
+| 修改手动场景 | 把“客厅观影”放到客厅和玄关页，取消全屋显示，保留原有别名并加一句“看电影”。 |
 | 极客版自动化 | 用极客版中枢每天早上七点打开客厅插座。 |
 | 极客版网页内网穿透 | 帮我开一个中枢网关的内网穿透。 |
 
@@ -97,6 +104,27 @@ node bin/mivibe.js call automation.preview '{"homeId":"100","name":"晚间关灯
 创建后，`confirmed: true` 表示回读配置与提交内容相符，未实际运行场景。若返回 `accepted` 且 `confirmed: false`，请用 `scene.get` 核对返回的 ID。回读发现差异时，`differences` 会列出需要核对的部分。若收到 `NOT_CONFIRMED`，请先用 `scene.list` 查找新场景，避免重复创建。
 
 `device.set` 会回读可读属性。只写属性返回 `readback: "not_readable"`，表示只能确认请求已受理。读不到实时值或数值不符时，请用 `device.get` 选择 `source: "device"` 复查。
+
+## 修改手动场景
+
+用 `scene.list` 定位手动场景，用 `home.list` 查询同一家庭的房间 ID。下面的例子预览把“客厅观影”放到两个房间页、取消全屋显示，并将小爱别名设为“看电影”和“打开影院”。请替换示例 ID，原名称和版本取自 `scene.get`。
+
+```sh
+node bin/mivibe.js call scene.get '{"homeId":"100","sceneId":"81"}'
+node bin/mivibe.js call scene.update.preview '{"homeId":"100","sceneId":"81","name":"客厅观影","version":"替换为查询返回的版本","settings":{"display":{"wholeHome":false,"roomIds":["11","12"]},"aliases":["看电影","打开影院"]}}'
+```
+
+查看预览的 `before`、`settings` 和 `changes`。需要保存时，用同一组参数调用 `scene.update`。MCP 对应 `scene_get`、`scene_update_preview` 和 `scene_update`。改名时保留原 `name`，另传 `newName`。新建手动场景时，`scene.preview` 和 `scene.create` 也接受以下 `settings` 字段。
+
+| 字段 | 用法 |
+| --- | --- |
+| `display.wholeHome` | `true` 显示在全屋页，`false` 取消。只传这一项可保留房间页。 |
+| `display.roomIds` | 房间 ID 字符串数组，只影响展示位置，`[]` 清空房间页。 |
+| `aliases` | 每项填写“小爱同学”之后的短语，自动去掉开头的唤醒词并去重。`[]` 清空自定义别名，保留原有的场景名称语音控制设置。 |
+| `enablePush` | `true` 开启执行结果通知，`false` 关闭。 |
+| `iconKey` | 例如 `video` 为电影，`default` 恢复默认。完整选项见 `node bin/mivibe.js tools scene.update`。 |
+
+修改时，省略的字段保留原值。**房间和别名数组会整组替换**，追加时请把原有项目一并传入。若返回 `SCENE_SETTINGS_CHANGED`，请重新读取并核对最新配置。若结果未确认，请先用 `scene.get` 核对原 ID，避免重复写入。回读确认只代表云端配置一致，小爱识别和手机通知需另行验证。
 
 ## 接入 MCP
 
