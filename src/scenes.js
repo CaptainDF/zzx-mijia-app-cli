@@ -275,11 +275,42 @@ function cardId(device, card) {
   return createHash('sha256').update(JSON.stringify([device.did, device.model, card])).digest('hex').slice(0, 24);
 }
 
+function fallbackActions(device, spec) {
+  const properties = (spec.properties ?? []).filter(p =>
+    p.format === 'bool' && p.piid === 1 && Array.isArray(p.access) && p.access.includes('write'));
+  if (!properties.length) return;
+  const channel = /^(.+)\.s(\d+)$/.exec(device.did);
+  const siid = channel ? Number(channel[2]) : undefined;
+  const scoped = siid === undefined ? properties : properties.filter(p => p.siid === siid);
+  const selected = scoped.length ? scoped : properties;
+  const parent = channel && scoped.length ? { ...device, did: channel[1] } : device;
+  const cards = [];
+  for (const property of selected) {
+    const suffix = properties.length > 1 ? '按键' + (properties.indexOf(property) + 1) : '';
+    for (const value of [true, false]) {
+      cards.push({ name: (value ? '打开' : '关闭') + suffix, saId: 0, command: 'set_properties',
+        siid: property.siid, piid: property.piid, property, value });
+    }
+  }
+  return { device: parent, cards };
+}
+
 async function catalogue(account, home, did) {
   const spec = await account.client.deviceSpec({ homeId: home.homeId, did });
   const device = spec.device;
   if (device.did !== did || device.home_id !== home.homeId) throw new Error('Device does not belong to the selected home.');
   const actions = new Map(), triggers = new Map(), conditions = new Map(), seen = new Set();
+  let vendorOnly = 0;
+  const done = () => {
+    if (!actions.size && vendorOnly) {
+      const fallback = fallbackActions(device, spec);
+      if (fallback) {
+        for (const card of fallback.cards) actions.set(cardId(fallback.device, card), card);
+        return { device: fallback.device, actions, triggers, conditions };
+      }
+    }
+    return { device, actions, triggers, conditions };
+  };
   let cursor = {};
   for (let page = 0; page < 100; page++) {
     const data = await account.transport.request(service + 'GetSceneTCAConfigV3', {
@@ -294,6 +325,7 @@ async function catalogue(account, home, did) {
       for (const raw of Array.isArray(group.value?.action_list) ? group.value.action_list : []) {
         const card = decodeAction(raw, spec);
         if (card) actions.set(cardId(device, card), card);
+        else if (Number(raw?.protocol_type) === 1) vendorOnly++;
       }
       for (const raw of Array.isArray(group.value?.launch) ? group.value.launch : []) {
         if (!applies(raw, device)) continue;
@@ -301,7 +333,7 @@ async function catalogue(account, home, did) {
         for (const card of decodeConditions(raw, device, spec)) conditions.set(cardId(device, ['condition', card]), card);
       }
     }
-    if (!data.has_more) return { device, actions, triggers, conditions };
+    if (!data.has_more) return done();
     cursor = { max_home_id: data.max_home_id, max_did: data.max_did };
     const key = JSON.stringify(cursor);
     if (seen.has(key)) break;
@@ -428,7 +460,11 @@ async function prepareScene(account, args, automatic) {
   const refs = [...args.actions, ...(args.elseActions ?? []), ...conditionRefs, ...triggerRefs.filter(t => t?.type === 'device')];
   const ids = new Set(refs.filter(ref => !Object.hasOwn(ref, 'sceneId')).map(ref => ref.did));
   const catalogs = new Map();
-  for (const did of ids) catalogs.set(did, await catalogue(account, home, did));
+  for (const did of ids) {
+    const catalog = await catalogue(account, home, did);
+    catalogs.set(did, catalog);
+    if (!catalogs.has(catalog.device.did)) catalogs.set(catalog.device.did, catalog);
+  }
   const scenes = await listScenes(account, home);
   const actionGroup = list => ({ mode: 1, actions: list.map((ref,i) => Object.hasOwn(ref, 'sceneId')
     ? sceneCall(ref, i, scenes) : wireAction(catalogs.get(ref.did), ref, i, home.ownerUid)) });

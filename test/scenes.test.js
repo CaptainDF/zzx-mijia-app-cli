@@ -367,3 +367,59 @@ test('a daily automation can run a verified manual scene, and scene.get returns 
   await assert.rejects(sceneTools['automation.create'](account, args), /Unexpected scene identity/);
   assert.equal(writes.length, 1);
 });
+
+test('panels that only publish vendor commands fall back to their writable on/off properties', async () => {
+  const panelDid = 'lumi.panel.1.s4', parentDid = 'lumi.panel.1', panelModel = 'lumi.switch.n3acn3';
+  const properties = [2, 3, 4].map(siid => ({ siid, piid: 1, format: 'bool', name: 'on', access: ['read', 'write', 'notify'] }));
+  const panel = { did: panelDid, model: panelModel, home_id: homeId, name: '客厅餐厅灯' };
+  const writes = [];
+  const client = {
+    async listHomes() { return [{ id: homeId, uid: ownerUid }]; },
+    async deviceSpec(query) {
+      assert.deepEqual(query, { homeId, did: panelDid });
+      return { device: panel, properties, actions: [] };
+    },
+  };
+  const transport = {
+    async request(path, body, mode) {
+      const method = path.split('/').at(-1);
+      if (method === 'GetSimpleSceneList') {
+        return { manual_scene_info_list: writes.map((b, i) => ({ scene_id: String(i + 1), name: b.name, home_id: homeId })),
+          auto_scene_info_list: [] };
+      }
+      if (method === 'GetSceneList') {
+        return { data: { scene_info_list: writes.map((b, i) => ({
+          ...b, scene_id: String(i + 1), scene_trigger: JSON.stringify(b.scene_trigger),
+          scene_action: JSON.stringify({ ...b.scene_action, actions: b.scene_action.actions.map(a => ({
+            ...a, id: a.id + 20, payload_json: JSON.stringify(a.payload_json)
+          })) })
+        })) } };
+      }
+      if (method === 'GetSceneTCAConfigV3') {
+        const vendor = Array.from({ length: 9 }, (_, i) => ({
+          name: '开关键' + i, sa_id: 4830 + i, type: 0, protocol_type: 1,
+          payload: { command: panelModel + '.toggle_ctrl_neutral', value: ['channel_0', i % 2 ? 'on' : 'off'] },
+        }));
+        return { TCA_list: { model_TCA_list: [{ model: panelModel, dids: [panelDid], value: { action_list: vendor } }] } };
+      }
+      assert.equal(method, 'Edit');
+      assert.deepEqual(mode, { mutation: true });
+      writes.push(body);
+      return { scene_id: String(writes.length) };
+    },
+  };
+  const account = { client, transport, getActorUid: async () => actorUid };
+  const cards = await sceneTools['scene.cards'](account, { homeId, did: panelDid });
+  assert.deepEqual(cards.actions.map(c => c.name), ['打开按键3', '关闭按键3']);
+  const off = cards.actions.find(c => c.name === '关闭按键3');
+  assert.deepEqual(off, { cardId: off.cardId, name: '关闭按键3', siid: 4, piid: 1, value: false });
+  const created = await sceneTools['scene.create'](account, {
+    homeId, name: '面板验证', actions: [{ did: panelDid, cardId: off.cardId }],
+  });
+  assert.equal(created.confirmed, true);
+  assert.equal(writes[0].scene_action.actions[0].sa_id, 0);
+  assert.deepEqual(writes[0].scene_action.actions[0].payload_json, {
+    command: 'set_properties', delay_time: 0, device_name: panel.name, did: parentDid, model: panelModel, uid: ownerUid,
+    value: [{ did: parentDid, siid: 4, piid: 1, value: false }],
+  });
+});
