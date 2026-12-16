@@ -101,6 +101,8 @@ node bin/mivibe.js call automation.preview '{"homeId":"100","name":"晚间关灯
 
 `scene.preview` 和 `automation.preview` 与对应的创建工具使用相同参数。预览会读取米家数据，不会保存或执行场景。用 `scene.cards` 查动作卡片，预览后查看 `canCreate` 和 `duplicates`。确认需要创建时，把同一组参数传给 `scene.create` 或 `automation.create`。创建时会再次检查重复项，发现同名或配置相同的规则会返回 `DUPLICATE_SCENE`。
 
+`actions` 除设备卡片 `{did, cardId}` 和引用手动场景 `{sceneId}` 外，还支持房间灯组动作：`{"roomLight":{"roomId":"11","command":"close"}}` / `{"roomLight":{"roomId":"11","command":"open","excludeDids":["<通道did>"],"delaySeconds":1}}`，作用于该房间「照明（灯光和开关）」灯组。`excludeDids` 是不参与的通道（必须是该房间下的通道 did，空数组/省略表示全部参与），`open` 时实际打开 = 房间灯通道 − 排除列表。预览会按设备型号过滤出灯/开关通道并给出 `actualDids`；这类动作不需要 `scene.cards` 卡片。
+
 创建后，`confirmed: true` 表示回读配置与提交内容相符，未实际运行场景。若返回 `accepted` 且 `confirmed: false`，请用 `scene.get` 核对返回的 ID。回读发现差异时，`differences` 会列出需要核对的部分。若收到 `NOT_CONFIRMED`，请先用 `scene.list` 查找新场景，避免重复创建。
 
 `device.set` 会回读可读属性。只写属性返回 `readback: "not_readable"`，表示只能确认请求已受理。读不到实时值或数值不符时，请用 `device.get` 选择 `source: "device"` 复查。

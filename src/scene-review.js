@@ -65,11 +65,23 @@ export function compareWith(expected) {
   };
 }
 
-export function describePlan({ home, kind, body, catalogs, duplicates, settings }, args) {
+export function describePlan({ home, kind, body, catalogs, duplicates, settings, devices }, args) {
   const deviceInfo = did => {
     const { name, room } = catalogs.get(did).device;
     return { did, device: name, room };
   };
+  // Room light-group steps act on the room's light/switch channels only; when
+  // the device list is available, hide unrelated room members (locks, cameras…).
+  const deviceByDid = devices ? new Map(devices.map(device => [String(device.did), device])) : null;
+  const multiChannelParents = deviceByDid
+    ? new Set([...deviceByDid.keys()].filter(did => did.includes('.s')).map(did => did.slice(0, did.indexOf('.s'))))
+    : null;
+  const channelDids = room => (room?.dids || []).map(String).filter(did => {
+    if (!deviceByDid) return true;
+    const device = deviceByDid.get(did);
+    return Boolean(device && !multiChannelParents.has(did) &&
+      /\.(?:switch|light)\.|^giot\.plug\./i.test(String(device.model || '')));
+  });
   function event(ref, card) {
     return {
       ...deviceInfo(ref.did), name: card.name, key: card.key, operator: card.operator,
@@ -80,6 +92,15 @@ export function describePlan({ home, kind, body, catalogs, duplicates, settings 
   function action({ name, order, payload_json: payload }) {
     const common = { order, name, delaySeconds: payload.delay_time };
     if (payload.scene_id) return { ...common, sceneId: payload.scene_id };
+    if (payload.command === 'special_command') {
+      const value = payload.value || {};
+      const room = (home.rooms || []).find(item => String(item.id) === String(value.room_id));
+      const channels = channelDids(room);
+      const excludeDids = (value.filter_dids || []).map(String);
+      const excluded = new Set(excludeDids);
+      return { ...common, roomId: String(value.room_id), room: room?.name, command: value.command_type,
+        excludeDids, actualDids: channels.filter(did => !excluded.has(did)) };
+    }
     const target = { ...common, ...deviceInfo(payload.did) };
     if (payload.command === 'action') {
       const { siid, aiid, in: inputs } = payload.value;

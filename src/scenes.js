@@ -23,7 +23,20 @@ const cardAction = object({
 }, ['did', 'cardId']);
 const actionRef = { oneOf: [cardAction, object({
   sceneId: { ...id, description: 'ID of a manual scene returned by scene.list in this home.' }, delaySeconds,
-}, ['sceneId'])] };
+}, ['sceneId']),
+object({
+  roomLight: {
+    type: 'object', additionalProperties: false,
+    description: 'Room light-group action: runs the room’s 照明（灯光和开关） group. excludeDids are room channels left untouched (the rest are switched).',
+    properties: {
+      roomId: { ...id, description: '房间 ID，来自 home.list。' },
+      command: { enum: ['close', 'open'], description: 'close = 关灯组全部；open = 打开灯组，排除 excludeDids 后剩下的通道。' },
+      excludeDids: { type: 'array', items: id, maxItems: 64, description: '不参与本次动作的通道 did（必须是该房间下的通道，如 <面板>.s2）。' },
+      delaySeconds,
+    },
+    required: ['roomId', 'command'],
+  },
+}, ['roomLight'])] };
 const definition = {
   homeId: id, name, actions: { type: 'array', items: actionRef, minItems: 1, maxItems: 64 },
   timeZone: { type: 'string', description: 'IANA timezone, defaults to Asia/Shanghai.' },
@@ -368,6 +381,23 @@ function sceneCall(ref, index, scenes) {
     device_group_id: 0, nested_scene_info: null, std_sa_id: '', option_ids: [], data_ver: 0, need_fill: 0 };
 }
 
+function wireRoomLight(ref, index, home) {
+  const { roomId, command, excludeDids = [], delaySeconds: delay } = ref.roomLight;
+  const room = (home.rooms || []).find(room => String(room.id) === String(roomId));
+  if (!room) throw new Error('请从 home.list 选择当前家庭的有效房间。');
+  if (!['open', 'close'].includes(command)) throw new Error('房间灯组动作只支持 open 或 close。');
+  const channels = new Set((room.dids || []).map(String));
+  const exclude = [...new Set(excludeDids.map(String))];
+  if (exclude.some(did => !channels.has(did))) throw new Error('排除列表必须来自该房间下的通道。');
+  const order = index + 1;
+  const delaySeconds = actionDelay({ delaySeconds: delay });
+  return { group_id: 0, id: order, order, type: 4, name: command === 'open' ? '打开' : '关闭', payload: '',
+    payload_json: { command: 'special_command', delay_time: delaySeconds, device_name: `${room.name}照明（灯光和开关）`,
+      value: { command_type: command === 'open' ? 'light-open' : 'light-close', filter_dids: exclude,
+        room_id: Number(roomId), sub_command_list: [] } },
+    protocol_type: 2, sa_id: 0, from: 4, device_group_id: 0, nested_scene_info: null, std_sa_id: '', option_ids: [], data_ver: 0, need_fill: 0 };
+}
+
 function wireAction({ device, actions }, ref, index, uid) {
   const card = actions.get(ref.cardId);
   if (!card) throw new Error('Action card unavailable. Read scene.cards again.');
@@ -467,7 +497,7 @@ async function prepareScene(account, args, automatic) {
     throw new Error('请为条件分支选择至少一个状态条件。');
   }
   const refs = [...args.actions, ...(args.elseActions ?? []), ...conditionRefs, ...triggerRefs.filter(t => t?.type === 'device')];
-  const ids = new Set(refs.filter(ref => !Object.hasOwn(ref, 'sceneId')).map(ref => ref.did));
+  const ids = new Set(refs.filter(ref => !Object.hasOwn(ref, 'sceneId') && !Object.hasOwn(ref, 'roomLight')).map(ref => ref.did));
   const catalogs = new Map();
   for (const did of ids) {
     const catalog = await catalogue(account, home, did);
@@ -475,8 +505,13 @@ async function prepareScene(account, args, automatic) {
     if (!catalogs.has(catalog.device.did)) catalogs.set(catalog.device.did, catalog);
   }
   const scenes = await listScenes(account, home);
+  let devices;
+  if (refs.some(ref => Object.hasOwn(ref, 'roomLight')) && typeof account.client.listDevices === 'function') {
+    devices = await account.client.listDevices(home.homeId);
+  }
   const actionGroup = list => ({ mode: 1, actions: list.map((ref,i) => Object.hasOwn(ref, 'sceneId')
-    ? sceneCall(ref, i, scenes) : wireAction(catalogs.get(ref.did), ref, i, home.ownerUid)) });
+    ? sceneCall(ref, i, scenes) : Object.hasOwn(ref, 'roomLight') ? wireRoomLight(ref, i, home)
+    : wireAction(catalogs.get(ref.did), ref, i, home.ownerUid)) });
   const triggers = triggerRefs.map((ref,i) => ({ ...wireTrigger(ref, catalogs, timeZone), order: i + 1 }));
   const conditions = conditionRefs.map((ref,i) => {
     const catalogue = catalogs.get(ref.did);
@@ -496,7 +531,7 @@ async function prepareScene(account, args, automatic) {
   const body = args.settings ? applySettings(base, args.settings, home) : base;
   const kind = automatic ? 'automation' : 'manual';
   const settings = args.settings ? readSettings(body) : undefined;
-  const plan = { home, kind, body, catalogs, scenes, settings, compare: compareWith(body) };
+  const plan = { home, kind, body, catalogs, scenes, settings, devices, compare: compareWith(body) };
   return { ...plan, duplicates: await findDuplicates(account, plan) };
 }
 
