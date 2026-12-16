@@ -112,8 +112,16 @@ const behaviorKeys = new Set([
   'value','value_type','value_operation','protocol_type','sc_id','sa_id','option_ids','kid','vid','data_ver',
   'extra_json','value_json','payload_json','group_id','did','device_name','model','sub_props','attr',
   'min','max','siid','piid','eiid','aiid','in','command','command_type','delay_time','scene_id','room_id',
+  'filter_dids','sub_command_list',
   'title','desc','to','filter','extra','time_zone','std_sa_id','std_sc_id','use_title','alias','voice_alias',
 ]);
+
+// Room light-group steps carry a filter_dids list; the cloud sometimes stores
+// legacy non-JSON strings such as "[(null)]" in nested extra fields. Keep the
+// raw string instead of failing the whole scene read.
+function safeSection(raw) {
+  try { return section(raw); } catch { return raw; }
+}
 
 function behavior(value) {
   if (Array.isArray(value)) return value.map(behavior);
@@ -121,7 +129,8 @@ function behavior(value) {
   const visible = {};
   for (const [key, raw] of Object.entries(value)) {
     if (!behaviorKeys.has(key)) continue;
-    visible[key] = behavior(key.endsWith('_json') || ['value','filter','extra','voice_alias'].includes(key) ? section(raw) : raw);
+    const nested = key.endsWith('_json') || ['value','filter','extra','voice_alias'].includes(key);
+    visible[key] = behavior(nested ? safeSection(raw) : raw);
   }
   return visible;
 }
