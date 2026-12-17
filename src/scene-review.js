@@ -106,6 +106,10 @@ export function describePlan({ home, kind, body, catalogs, duplicates, settings,
       const { siid, aiid, in: inputs } = payload.value;
       return { ...target, siid, aiid, inputs: inputs.map(({ piid, value }) => ({ piid, value })) };
     }
+    if (payload.command === 'toggle_ctrl_neutral') {
+      const [channel, state] = payload.value;
+      return { ...target, channel, state };
+    }
     const [{ siid, piid, value }] = payload.value;
     return { ...target, siid, piid, value };
   }

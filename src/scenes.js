@@ -206,10 +206,29 @@ function applies(card, device) {
 function decodeAction(card, spec) {
   const { device } = spec;
   const payload = card?.payload;
-  if (!applies(card, device) || !card.name || Number(card.type) !== 0 || Number(card.protocol_type) !== 2 ||
+  if (!applies(card, device) || !card.name || Number(card.type) !== 0 ||
       !Number.isSafeInteger(Number(card.sa_id)) || Number(card.sa_id) <= 0 || typeof payload?.command !== 'string') return;
   const prefix = device.model + '.';
   const command = payload.command.startsWith(prefix) ? payload.command.slice(prefix.length) : payload.command;
+  if (Number(card.protocol_type) === 1) {
+    // lumi 等面板只下发 protocol_type 1 的厂商指令卡片（toggle_ctrl_neutral）：
+    // 按 App 原生结构落库 = protocol_type 1 + 原 sa_id + command + value ['channel_N','on|off|toggle']。
+    if (command !== 'toggle_ctrl_neutral' || payload.plug_id || payload.attr) return;
+    const value = payload.value;
+    if (!Array.isArray(value) || value.length !== 2) return;
+    const [channel, state] = value;
+    const slot = typeof channel === 'string' && /^channel_(\d+)$/.exec(channel);
+    if (!slot || !['on', 'off', 'toggle'].includes(state)) return;
+    const switches = (spec.properties ?? [])
+      .filter(p => p.name === 'on' && p.format === 'bool' && Array.isArray(p.access) && p.access.includes('write'))
+      .sort((a, b) => a.siid - b.siid);
+    const property = switches[Number(slot[1])];
+    if (!property) return;
+    const channelDid = /\.s(\d+)$/.exec(device.did);
+    if (channelDid && Number(channelDid[1]) !== property.siid) return;
+    return { name: card.name, saId: Number(card.sa_id), command, protocol: 1, siid: property.siid, channel, state };
+  }
+  if (Number(card.protocol_type) !== 2) return;
   if (command === 'action') {
     const slot = payload.value;
     if (payload.attr || !Array.isArray(slot?.in)) return;
@@ -407,6 +426,15 @@ function wireAction({ device, actions }, ref, index, uid) {
   } else if (ref.value !== undefined) throw new Error('This action card has a fixed value.');
   const delay = actionDelay(ref);
   const { did, model, name: device_name } = device;
+  if (card.protocol === 1) {
+    if (ref.inputs !== undefined) throw new Error('Property cards do not take action inputs.');
+    // lumi 等厂商指令：按 App 原生结构落库，did 用面板父设备，protocol_type 1 + 原始 sa_id。
+    const panelDid = did.replace(/\.s\d+$/, '');
+    return { group_id: 0, id: index + 1, order: index + 1, type: 0, name: card.name, payload: '',
+      payload_json: { command: card.command, delay_time: delay, device_name, did: panelDid, model, value: [card.channel, card.state] },
+      protocol_type: 1, sa_id: card.saId, from: 1, device_group_id: 0, nested_scene_info: null,
+      std_sa_id: '', option_ids: [], data_ver: 0, need_fill: 0 };
+  }
   let value;
   if (card.command === 'action') {
     const inputs = ref.inputs ?? [];
@@ -503,6 +531,8 @@ async function prepareScene(account, args, automatic) {
     const catalog = await catalogue(account, home, did);
     catalogs.set(did, catalog);
     if (!catalogs.has(catalog.device.did)) catalogs.set(catalog.device.did, catalog);
+    const panelDid = String(catalog.device.did).replace(/\.s\d+$/, '');
+    if (!catalogs.has(panelDid)) catalogs.set(panelDid, catalog);
   }
   const scenes = await listScenes(account, home);
   let devices;
@@ -649,14 +679,18 @@ export const sceneTools = {
     const { actions, triggers, conditions } = await catalogue(account, await resolveHome(account, homeId), did);
     return {
       conditions: [...conditions].map(([cardId, card]) => ({ cardId, ...describeCondition(card) })),
-      actions: [...actions].map(([cardId, { name, value, range, siid, piid, aiid, fields }]) => ({
-        cardId, name, siid, ...(piid ? { piid } : { aiid }), ...(range ? { range } : value !== undefined ? { value } : {}),
-        ...(fields?.length ? {
-          inputs: fields.filter(field => !Object.hasOwn(field, 'fixed')).map(({ property, textLimit }) =>
-            textLimit ? { ...property, minLength: 1, maxLength: textLimit } : property),
-          fixedInputs: fields.filter(field => Object.hasOwn(field, 'fixed')).map(({ property, fixed }) => ({ piid: property.piid, value: fixed })),
-        } : {}),
-      })),
+      actions: [...actions].map(([cardId, card]) => {
+        if (card.protocol === 1) return { cardId, name: card.name, channel: card.channel, value: [card.channel, card.state] };
+        const { name, value, range, siid, piid, aiid, fields } = card;
+        return {
+          cardId, name, siid, ...(piid ? { piid } : { aiid }), ...(range ? { range } : value !== undefined ? { value } : {}),
+          ...(fields?.length ? {
+            inputs: fields.filter(field => !Object.hasOwn(field, 'fixed')).map(({ property, textLimit }) =>
+              textLimit ? { ...property, minLength: 1, maxLength: textLimit } : property),
+            fixedInputs: fields.filter(field => Object.hasOwn(field, 'fixed')).map(({ property, fixed }) => ({ piid: property.piid, value: fixed })),
+          } : {}),
+        };
+      }),
       triggers: [...triggers].map(([cardId, { name, key, value, range, unit, operator }]) => ({
         cardId, name, key, ...(range ? { range, unit, operator } : { value }),
       })),
