@@ -16,17 +16,31 @@ function eventKey(item) {
     src: item.src, key: item.key, did: extra?.did, model: extra?.model, timeZone: extra?.time_zone,
     value: section(item.value_json), operation: item.value_operation ?? 0,
     options: item.option_ids ?? [], duration: item.duration ?? 0,
-    protocol: item.protocol_type, valueType: item.value_type, card: item.sc_id
+    protocol: item.protocol_type, valueType: item.value_type,
+    // 手动点击触发（src 'user'）没有卡片身份语义：App 建的 sc_id 为 0，本工具生成的是 1。
+    card: item.src === 'user' ? undefined : item.sc_id
+  };
+}
+
+// 房间灯组步骤：旧数据可能缺 filter_dids / sub_command_list，按空列表补齐；
+// 排除列表是集合语义（顺序不影响灯组行为），比较前排序。
+function actionValue(command, value) {
+  if (command !== 'special_command' || !value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const filter = value.filter_dids ?? [];
+  return {
+    command_type: value.command_type,
+    room_id: value.room_id == null ? undefined : String(value.room_id),
+    filter_dids: (Array.isArray(filter) ? filter : []).map(String).sort(),
+    sub_command_list: value.sub_command_list ?? []
   };
 }
 
 function actionKey(item, index) {
   const payload = section(item.payload_json);
-  const value = section(payload?.value);
+  const value = actionValue(payload?.command, section(payload?.value));
   return {
     order: item.order ?? index + 1, type: item.type, protocol: item.protocol_type,
-    group: item.group_id ?? 0, card: item.sa_id, model: payload?.model,
-    delay: payload?.delay_time ?? 0, command: payload?.command, did: payload?.did,
+    model: payload?.model, delay: payload?.delay_time ?? 0, command: payload?.command, did: payload?.did,
     sceneId: payload?.scene_id == null ? undefined : String(payload.scene_id),
     value, options: item.option_ids ?? []
   };
@@ -37,7 +51,20 @@ function actionGroup(raw) {
   if (group == null || group === '') return null;
   if (!Array.isArray(group.actions)) throw new Error('米家返回的动作列表不完整。');
   if (!group.actions.length) return null;
-  return { mode: group.mode, actions: group.actions.map(actionKey).sort((a, b) => a.order - b.order) };
+  // group_id（App 分组序号）与 mode（App 旧场景 0、工具 1）不参与行为比较，动作语义在 actions 内容里。
+  return { actions: group.actions.map(actionKey).sort((a, b) => a.order - b.order) };
+}
+
+// 缺省/空时段与“全天”cron 等价；App 旧数据里 cron 可能带尾随空格，比较前先归一化。
+const ALL_DAY = '0 0 0 * * * *';
+function activeWindowKey(window) {
+  if (!window) return { allDay: true };
+  const from = String(window.from ?? '').trim();
+  const to = String(window.to ?? '').trim();
+  const filter = section(window.filter) || '';
+  const extra = section(window.extra) || '';
+  if (from === ALL_DAY && to === ALL_DAY && !filter && !extra) return { allDay: true };
+  return { from, to, timeZone: window.time_zone, filter, extra };
 }
 
 function ruleKey(row) {
@@ -45,15 +72,16 @@ function ruleKey(row) {
   const condition = section(row.scene_condition);
   const window = section(row.timewindow);
   const conditions = condition?.conditions ?? [];
+  const triggerItems = trigger?.triggers;
   return {
-    triggers: Array.isArray(trigger?.triggers) && { mode: trigger.express, items: trigger.triggers.map(eventKey) },
+    // 单条触发/条件时 express 无“全部/任意”语义：App 建的为 0，本工具写 1。
+    triggers: Array.isArray(triggerItems) && {
+      mode: triggerItems.length > 1 ? trigger.express : 0, items: triggerItems.map(eventKey)
+    },
     conditions: (!condition || Array.isArray(condition.conditions)) &&
-      { mode: conditions.length ? condition.express : 0, items: conditions.map(eventKey) },
+      { mode: conditions.length > 1 ? condition.express : 0, items: conditions.map(eventKey) },
     actions: actionGroup(row.scene_action), elseActions: actionGroup(row.scene_else_action),
-    activeWindow: window && {
-      from: window.from, to: window.to, timeZone: window.time_zone,
-      filter: section(window.filter) || '', extra: section(window.extra) || ''
-    }
+    activeWindow: activeWindowKey(window)
   };
 }
 
