@@ -12,7 +12,7 @@ function tool(description, properties, required = Object.keys(properties)) {
 }
 
 export const deviceSchemas = {
-  'home.list': tool('列出扫码账号可访问的家庭和房间。', {}),
+  'home.list': tool('列出扫码账号可访问的家庭和房间；每个房间附带房间下的设备与通道 ID（dids，可用于房间灯组动作的排除列表）。', {}),
   'device.list': tool('列出指定家庭的设备，按房间、名称和型号定位设备。', { homeId }),
   'device.spec': tool('查看该设备的 MIoT 属性、读写权限、取值范围和动作参数。', deviceFields),
   'device.get': tool('读取一个设备属性。source 可选择自动、设备实时值或云缓存。', {
@@ -204,7 +204,11 @@ export const deviceTools = {
   async 'home.list'({ client }) {
     const homes = await client.listHomes();
     return homes.map(({ id, name, roomlist = [] }) => ({
-      homeId: id, name, rooms: roomlist.map(room => ({ roomId: room.id, name: room.name }))
+      homeId: id, name,
+      rooms: roomlist.map(room => ({
+        roomId: room.id, name: room.name,
+        dids: Array.isArray(room.dids) ? room.dids.map(String) : []
+      }))
     }));
   },
   async 'device.list'({ client }, { homeId }) {

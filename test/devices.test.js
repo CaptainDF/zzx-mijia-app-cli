@@ -56,7 +56,7 @@ function account() {
 test('discover, select, read, write, invoke and rename through the public SDK', async () => {
   const ctx = account();
   const homes = await deviceTools['home.list'](ctx, {});
-  assert.deepEqual(homes, [{ homeId: '1', name: '示例家庭', rooms: [{ roomId: '2', name: '书房' }] }]);
+  assert.deepEqual(homes, [{ homeId: '1', name: '示例家庭', rooms: [{ roomId: '2', name: '书房', dids: ['example-fan'] }] }]);
   const [device] = await deviceTools['device.list'](ctx, target);
   assert.deepEqual(device, { ...target, name: '示例风扇', model: 'example.fan', roomId: '2', room: '书房', online: true });
   const spec = await deviceTools['device.spec'](ctx, target);
