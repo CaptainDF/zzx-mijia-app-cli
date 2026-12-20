@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { assertPropertyValue } from './devices.js';
 import { decodeConditions, describeCondition, wireCondition } from './conditions.js';
 import { geekSchemas, geekTools } from './geek.js';
-import { applySettings, displayName, editDifferences, readSettings, settingsDifferences, settingsSchema } from './manual-settings.js';
+import { applySettings, displayName, editDifferences, readSettings, readVoiceAccess, settingsDifferences, settingsSchema } from './manual-settings.js';
 import { compareWith, describePlan, section } from './scene-review.js';
 import { readBack, unconfirmed, writeOnce } from './write-confirmation.js';
 
@@ -78,7 +78,7 @@ const updateInput = {
 
 export const sceneSchemas = {
   'scene.list': tool('List manual scenes, automations and voice scenes in this home.', object({ homeId: id })),
-  'scene.get': tool('读取场景规则和启用状态。可编辑的手动场景另返回 settings 和 version，供 scene.update 使用。', object({ homeId: id, sceneId: id })),
+  'scene.get': tool('读取场景规则和启用状态。可编辑的手动场景另返回 settings 和 version，供 scene.update 使用；手动场景还返回只读的 voiceAccess（哪些小爱音箱被排除触发），不要回传给 scene.update。', object({ homeId: id, sceneId: id })),
   'scene.update.preview': tool('只读预览现有手动场景的属性变更。参数与 scene.update 相同。', updateInput),
   'scene.update': tool('按原 ID 修改手动场景名称、全屋和房间页、小爱别名、执行结果通知或图标。先用 scene.get 读取原名称和版本，提供 newName 或 settings，保存后回读。', updateInput),
   'scene.cards': tool('读取设备可用的触发、状态条件和动作卡，返回创建规则所需的 cardId。', object({ homeId: id, did: id })),
@@ -195,7 +195,9 @@ async function getScene(account, { homeId, sceneId }) {
       definition[key] = behavior(parsed);
     }
   }
-  return { ...summary, ...(settings ? { settings, version } : {}),
+  // voiceAccess 是只读说明（哪些音箱被排除），与可回写的 settings 分开，避免被原样传回 scene.update。
+  const voiceAccess = summary.kind === 'manual' ? readVoiceAccess(row) : null;
+  return { ...summary, ...(settings ? { settings, version } : {}), ...(voiceAccess ? { voiceAccess } : {}),
     ...(row.enable != null ? { enabled: row.enable === true || row.enable === 1 || row.enable === '1' } : {}), definition };
 }
 

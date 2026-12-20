@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { callTool } from '../src/tools.js';
+import { readVoiceAccess } from '../src/manual-settings.js';
 
 const target = { homeId: '100', sceneId: '81' };
 const voice = { use_title: 0, alias: ['开始看电影'], private: 'hidden' };
@@ -277,4 +278,67 @@ test('scenes whose display name cannot be derived from the room stay protected',
   await assert.rejects(update({ ...target, name: '客厅观影', version: 'any', settings: { enablePush: false } }),
     { code: 'SCENE_SETTINGS_CHANGED' });
   assert.equal(state.writes.length, 0);
+});
+
+// voice_alias.dids 是排除名单：is_allow:false = 禁止该音箱，未出现的音箱即允许。
+// 依据实测：主卧-晚安 dids 列了客厅/次卧/未知设备，缺席的正是被授权的主卧音箱。
+const withVoice = (voiceAlias) => ({
+  ...structuredClone(original),
+  scene_trigger: JSON.stringify({ express: 1, triggers: [{ ...trigger, extra_json: JSON.stringify({ voice_alias: voiceAlias }) }] }),
+});
+
+test('voice access reports blocked speakers as an exclusion list, not an allow list', () => {
+  // 真实形态：主卧-晚安只授权主卧音箱，dids 列出的是被排除的三台。
+  const access = readVoiceAccess(withVoice({
+    alias: ['主卧晚安'], use_title: 1,
+    dids: [
+      { is_allow: false, scene_id: '1585998233560862720', uid: '88370977', voice_dev_id: '425549105' },
+      { is_allow: false, scene_id: '1585998233560862720', uid: '88370977', voice_dev_id: '114984917' },
+      { is_allow: false, scene_id: '1585998233560862720', uid: '88370977', voice_dev_id: '627705153' },
+    ],
+  }));
+  assert.equal(access.configured, true);
+  assert.deepEqual(access.aliases, ['主卧晚安']);
+  assert.deepEqual(access.blockedVoiceDeviceIds, ['114984917', '425549105', '627705153']);
+  assert.equal(access.allowedVoiceDeviceIds, undefined, '没有显式 is_allow:true 时不臆造允许列表');
+
+  // 别名列表为空但结构存在：算已配置（App 里能看到语音入口）。
+  assert.deepEqual(readVoiceAccess(withVoice({ alias: [], use_title: 1 })), {
+    configured: true, aliases: [], blockedVoiceDeviceIds: [],
+  });
+
+  // 显式 is_allow:true 如实保留，不猜测它与排除名单的优先级。
+  const explicit = readVoiceAccess(withVoice({ alias: ['x'], use_title: 1, dids: [
+    { is_allow: true, voice_dev_id: '111' }, { is_allow: false, voice_dev_id: '222' },
+  ] }));
+  assert.deepEqual(explicit.allowedVoiceDeviceIds, ['111']);
+  assert.deepEqual(explicit.blockedVoiceDeviceIds, ['222']);
+});
+
+test('voice access distinguishes never-configured scenes and survives malformed data', () => {
+  // extra_json 为 null：从没配过语音，App 里找不到语音入口。
+  const never = structuredClone(original);
+  never.scene_trigger = JSON.stringify({ express: 1, triggers: [{ ...trigger, extra_json: null }] });
+  assert.deepEqual(readVoiceAccess(never), { configured: false, aliases: [], blockedVoiceDeviceIds: [] });
+
+  // 非手动触发（自动化）没有语音入口概念。
+  const auto = structuredClone(original);
+  auto.scene_trigger = JSON.stringify({ express: 1, triggers: [{ src: 'timer', key: 'timer.crontab', extra_json: null }] });
+  assert.equal(readVoiceAccess(auto), null);
+
+  // dids 不是数组：无法判断范围，返回 null 而不是谎报“无限制”。
+  assert.equal(readVoiceAccess(withVoice({ alias: ['x'], dids: 'oops' })), null);
+  assert.equal(readVoiceAccess(withVoice({ alias: [1, 2] })), null);
+});
+
+test('scene.get exposes voiceAccess without polluting the writable settings', async () => {
+  const { state, get, update } = fixture();
+  state.row = withVoice({ alias: ['主卧晚安'], use_title: 1,
+    dids: [{ is_allow: false, voice_dev_id: '425549105' }] });
+  const scene = await get();
+  assert.deepEqual(scene.voiceAccess, { configured: true, aliases: ['主卧晚安'], blockedVoiceDeviceIds: ['425549105'] });
+  // settings 必须保持可原样回传：schema 禁止额外字段，混入只读字段会让 scene.update 报参数错误。
+  assert.deepEqual(Object.keys(scene.settings).sort(), ['aliases', 'display', 'enablePush', 'iconKey']);
+  const saved = await update({ ...target, name: scene.name, version: scene.version, settings: { aliases: ['主卧晚安'] } });
+  assert.equal(saved.confirmed, true);
 });

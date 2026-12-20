@@ -71,6 +71,34 @@ export function readSettings(row) {
   } catch { return null; }
 }
 
+// 语音入口的音箱范围（只读）。语义经实测确认：
+// voice_alias.dids 是**排除名单**——is_allow:false 表示明确禁止该音箱，
+// 未出现在 dids 里的音箱即允许。实测证据：主卧-晚安 dids 列了客厅/次卧/未知设备，
+// 缺席的正是被授权的主卧音箱；次卧-晚安反之。extra_json 为 null 表示从未配置过语音。
+// 放在顶层而非 settings 里：settings 会被原样回传给 scene.update，而其 schema 禁止额外字段。
+export function readVoiceAccess(row) {
+  try {
+    const group = decode(row.scene_trigger);
+    const trigger = group.triggers?.[0];
+    if (group.triggers?.length !== 1 || trigger?.src !== 'user' || trigger.key !== 'user.click') return null;
+    if (trigger.extra_json == null || trigger.extra_json === '') return { configured: false, aliases: [], blockedVoiceDeviceIds: [] };
+    const voice = decode(decode(trigger.extra_json).voice_alias);
+    const aliases = voice?.alias ?? [];
+    if (!Array.isArray(aliases) || aliases.some(a => typeof a !== 'string')) return null;
+    const dids = voice?.dids ?? [];
+    if (!Array.isArray(dids)) return null;
+    const blocked = dids.filter(entry => entry?.is_allow === false)
+      .map(entry => String(entry.voice_dev_id));
+    // 允许列表里的显式授权项（若云端出现），如实保留，不猜测其与排除名单的优先级。
+    const allowed = dids.filter(entry => entry?.is_allow === true).map(entry => String(entry.voice_dev_id));
+    return {
+      configured: true, aliases,
+      blockedVoiceDeviceIds: [...new Set(blocked)].sort(),
+      ...(allowed.length ? { allowedVoiceDeviceIds: [...new Set(allowed)].sort() } : {}),
+    };
+  } catch { return null; }
+}
+
 function normalizeAlias(value) {
   const phrase = value.trim().replace(/^小爱同学[，,、。！!\s]*/u, '').trim();
   if (!phrase || /[\u0000-\u001f]/.test(phrase)) throw new Error('请在唤醒词后填写完整短语，每项一条。');

@@ -130,6 +130,25 @@ node bin/mivibe.js call scene.update.preview '{"homeId":"100","sceneId":"81","na
 
 修改时，省略的字段保留原值。**房间和别名数组会整组替换**，追加时请把原有项目一并传入。若返回 `SCENE_SETTINGS_CHANGED`，请重新读取并核对最新配置。若结果未确认，请先用 `scene.get` 核对原 ID，避免重复写入。回读确认只代表云端配置一致，小爱识别和手机通知需另行验证。
 
+### 哪些小爱音箱能触发（只读）
+
+`scene.get` 返回 `voiceAccess`，说明该场景的语音范围。它是只读字段，**不要回传给 `scene.update`**——`settings` 的 schema 拒绝额外字段。
+
+| 字段 | 含义 |
+|---|---|
+| `configured` | `false` 表示从未配置过语音，米家 App 里也没有语音入口 |
+| `aliases` | 小爱自定义指令词 |
+| `blockedVoiceDeviceIds` | **排除名单**：这些音箱被明确禁止触发；**未出现在其中的音箱即可触发** |
+| `allowedVoiceDeviceIds` | 仅在云端给出显式 `is_allow: true` 时出现 |
+
+例如下面这条表示：主卧音箱（`2040799038`）能触发，客厅（`425549105`）、次卧（`114984917`）和一台已移除的旧音箱（`627705153`）被排除。
+
+```json
+{ "configured": true, "aliases": ["主卧晚安"], "blockedVoiceDeviceIds": ["114984917", "425549105", "627705153"] }
+```
+
+哪些音箱能响应只能在米家 App 的「场景 → 更多设置 → 小爱语音控制」里改，工具只读不改。
+
 ## 接入 MCP
 
 支持本地 stdio MCP 的 Agent 可在项目目录运行 `node bin/mivibe.js mcp-config`，将输出的配置加入客户端后重新加载。先调用 `account_unlock`。如果返回本机链接，在运行 MCP 的同一台电脑打开页面设置或输入口令。首次也可以展开“不使用加密”，选择“确认以明文保存”。不要把口令发到对话或作为工具参数。返回 `unlocked: true` 时可直接继续。

@@ -30,6 +30,8 @@ node bin/mivibe.js call home.list '{}'
 
 手动场景的 `settings.display.wholeHome` 和 `settings.display.roomIds` 独立控制全屋页与房间页。房间 ID 取自同一家庭的 `home.list`，不改变动作范围。`settings.aliases` 填小爱唤醒词后的短语。房间和别名数组均为整组替换，追加时先合并原值，明确要求清空时才传空数组。执行结果通知用 `settings.enablePush`，图标用 `settings.iconKey`。创建手动场景也可传 `settings`。若未返回版本或版本已变化，重新核对原场景，避免覆盖 App 修改。未确认时按原 ID 回读，勿重复写入。
 
+`scene.get` 另返回只读的 `voiceAccess`，说明哪些小爱音箱能触发该场景，**不要回传给 `scene.update`**（`settings` 的 schema 拒绝额外字段）。`voiceAccess.configured: false` 表示从未配置过语音，App 里也没有语音入口。`configured: true` 时，`blockedVoiceDeviceIds` 是**排除名单**（`is_allow: false` 的音箱被明确禁止），**未出现在其中的音箱即可触发**；`allowedVoiceDeviceIds` 仅在云端给出显式 `is_allow: true` 时出现。哪些音箱能响应只能在米家 App 的「小爱语音控制」里改，工具只读不改。
+
 ## 复刻
 
 `src/account.js` 管理扫码会话。`src/devices.js`、`src/scenes.js`、`src/geek.js` 和 `src/tunnel.js` 实现工具。`src/tools.js` 将参数校验和调用逻辑提供给 CLI 和 MCP。新的工具同时导出描述、输入 schema 和实现，两个入口就能从同一份定义发现它。
