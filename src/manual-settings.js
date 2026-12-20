@@ -32,6 +32,15 @@ export const settingsSchema = {
 const roomSet = ids => [...new Set(ids.map(String))].sort();
 const encodeLike = (raw, value) => typeof raw === 'string' ? JSON.stringify(value) : value;
 
+// GetSceneList 的 name 是展示名：所属房间（room_id）非空时云端会拼上「房间名-」。
+// 存储本名以 GetSimpleSceneList 为准；还原不出展示名时返回 null，调用方按不可编辑处理。
+export function displayName(row, home, name) {
+  const roomId = String(row?.room_id ?? '');
+  if (!roomId || roomId === '0') return name;
+  const room = (home?.rooms ?? []).find(item => String(item.id) === roomId);
+  return room?.name ? `${room.name}-${name}` : null;
+}
+
 function decode(raw) {
   const value = section(raw);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('无法完整读取手动场景。');
@@ -99,8 +108,10 @@ export function settingsDifferences(expected, current) {
 
 // Existing scenes can contain actions and trigger extensions outside our card catalogue.
 // Compare the full saved sections, including use_title and unknown fields.
-export function editDifferences(edited, actual) {
-  const differences = ['name','enable','enable_consist','room_id','icon_url'].filter(key => edited[key] !== actual[key]);
+// 本名存于 GetSimpleSceneList；GetSceneList 的 name 是按所属房间拼出的展示名，两者按 displayName 换算。
+export function editDifferences(edited, actual, home) {
+  const differences = ['enable','enable_consist','room_id','icon_url'].filter(key => edited[key] !== actual[key]);
+  if (edited.name !== actual.name && displayName(actual, home, edited.name) !== actual.name) differences.push('name');
   for (const key of ['scene_action','scene_else_action','scene_condition','scene_trigger','timewindow']) {
     if (edited[key] === actual[key]) continue;
     if (!isDeepStrictEqual(section(edited[key]), section(actual[key]))) differences.push(key);

@@ -19,13 +19,14 @@ function fixture() {
   const state = { row: structuredClone(original), kind: 'manual', writes: [] };
   const account = {
     getActorUid: async () => '201',
-    client: { listHomes: async () => [{ id: target.homeId, uid: 200, roomlist: ['11','12','13'].map(id => ({ id })) }] },
+    client: { listHomes: async () => [{ id: target.homeId, uid: 200, roomlist: ['11','12','13'].map(id => ({ id, name: '房间' + id })) }] },
     transport: { async request(path, body, mode) {
       assert.equal(body.home_id, target.homeId);
       assert.equal(body.owner_uid, '200');
       const { row } = state;
       if (path.endsWith('/GetSimpleSceneList')) {
-        const summary = { scene_id: row.scene_id, name: state.name ?? row.name };
+        // 列表接口返回存储本名；展示名（房间前缀）只出现在 GetSceneList。
+        const summary = { scene_id: row.scene_id, name: state.name ?? state.baseName ?? row.name };
         const list = { manual_scene_info_list: [], auto_scene_info_list: [{ scene_id: '90', name: '定时关灯' }] };
         list[state.kind + '_scene_info_list'].push(summary);
         if (state.ambiguous) list.auto_scene_info_list.push(summary);
@@ -36,6 +37,10 @@ function fixture() {
       assert.deepEqual(mode, { mutation: true });
       state.writes.push(structuredClone(body));
       state.row = structuredClone(body);
+      state.baseName = body.name;
+      // 云端按所属房间把本名拼成展示名后回存，模拟真实行为。
+      const room = ['11','12','13'].map(id => ({ id, name: '房间' + id })).find(r => String(r.id) === String(body.room_id));
+      if (room) state.row.name = `${room.name}-${body.name}`;
       state.afterWrite?.(state.row);
       return { data: { scene_id: body.scene_id } };
     } },
@@ -165,4 +170,58 @@ test('a lost receipt without a matching readback stays unconfirmed and never ret
   };
   await assert.rejects(update(await input({ aliases: [] })), { code: 'NOT_CONFIRMED' });
   assert.equal(state.writes.length, 1);
+});
+
+// 房间页场景：GetSceneList 的 name 是「房间名-本名」展示名，GetSimpleSceneList 才是本名。
+test('room-page scenes are editable and always submit the stored name, never the display name', async () => {
+  const { state, call, get, input, update } = fixture();
+  // 云端已按所属房间拼好展示名；列表接口仍给本名。
+  state.row = { ...structuredClone(original), room_id: '11', name: '房间11-客厅观影' };
+  state.baseName = '客厅观影';
+
+  const before = await get();
+  assert.equal(before.name, '客厅观影', 'scene.get 返回本名而非展示名');
+  assert.ok(before.version, '房间页场景应可编辑');
+
+  // 只改设置：提交体里的 name 必须是本名，否则云端会再叠一层前缀。
+  const saved = await update(await input({ enablePush: false }));
+  assert.equal(saved.confirmed, true);
+  assert.equal(saved.changed, true);
+  assert.equal(state.writes[0].name, '客厅观影');
+  assert.equal(state.writes[0].room_id, '11');
+  assert.equal(state.row.name, '房间11-客厅观影', '云端回存仍是展示名');
+
+  // 改名：按本名去重，回读时展示名换算后应匹配。
+  const { name, version } = await get();
+  const renamed = await update({ ...target, name, version, newName: '客厅电影' });
+  assert.equal(renamed.confirmed, true);
+  assert.equal(renamed.name, '客厅电影');
+  assert.equal(state.writes[1].name, '客厅电影');
+  assert.equal(state.row.name, '房间11-客厅电影');
+  assert.equal((await get()).name, '客厅电影');
+
+  // 判重仍按本名：与已有自动化同名应被拒，不会因为前缀放过。
+  const current = await get();
+  await assert.rejects(update({ ...target, name: current.name, version: current.version, newName: ' 定时关灯 ' }),
+    { code: 'DUPLICATE_SCENE' });
+  assert.equal(state.writes.length, 2);
+});
+
+test('scenes whose display name cannot be derived from the room stay protected', async () => {
+  const { state, get, update } = fixture();
+  // 所属房间已被删除：无法还原展示名，不能确认定义与列表一致，拒绝编辑。
+  state.row = { ...structuredClone(original), room_id: '99', name: '房间99-客厅观影' };
+  state.baseName = '客厅观影';
+  assert.equal((await get()).version, undefined);
+  await assert.rejects(update({ ...target, name: '客厅观影', version: 'any', settings: { enablePush: false } }),
+    { code: 'SCENE_SETTINGS_CHANGED' });
+  assert.equal(state.writes.length, 0);
+
+  // 展示名与「房间名-本名」对不上（云端返回无法解释的名称），同样拒绝。
+  state.row = { ...structuredClone(original), room_id: '11', name: '无法解释的名称' };
+  state.baseName = '客厅观影';
+  assert.equal((await get()).version, undefined);
+  await assert.rejects(update({ ...target, name: '客厅观影', version: 'any', settings: { enablePush: false } }),
+    { code: 'SCENE_SETTINGS_CHANGED' });
+  assert.equal(state.writes.length, 0);
 });

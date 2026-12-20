@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { assertPropertyValue } from './devices.js';
 import { decodeConditions, describeCondition, wireCondition } from './conditions.js';
 import { geekSchemas, geekTools } from './geek.js';
-import { applySettings, editDifferences, readSettings, settingsDifferences, settingsSchema } from './manual-settings.js';
+import { applySettings, displayName, editDifferences, readSettings, settingsDifferences, settingsSchema } from './manual-settings.js';
 import { compareWith, describePlan, section } from './scene-review.js';
 import { readBack, unconfirmed, writeOnce } from './write-confirmation.js';
 
@@ -175,7 +175,10 @@ async function readScene(account, home, sceneId) {
   const [summary] = matches;
   const settings = summary.kind === 'manual' ? readSettings(row) : null;
   const actions = settings && section(row.scene_action)?.actions;
-  const editable = Array.isArray(actions) && actions.length > 0 && /^[1-9]\d*$/.test(sceneId) && row.name === summary.name &&
+  // 存储本名以列表接口为准；GetSceneList 的 name 是按所属房间拼出的展示名，
+  // 还原不出（房间已删除等）说明定义与列表对不上，按不可编辑处理。
+  const shown = displayName(row, home, summary.name);
+  const editable = Array.isArray(actions) && actions.length > 0 && /^[1-9]\d*$/.test(sceneId) && shown === row.name &&
     (row.owner_uid == null || String(row.owner_uid) === home.ownerUid);
   const version = editable ? createHash('sha256').update(JSON.stringify([home.homeId, home.ownerUid, row])).digest('base64url') : undefined;
   return { scenes, summary, row, settings, version };
@@ -598,7 +601,8 @@ async function submitScene(account, { home, kind, body, scenes, duplicates, comp
     differences = compare(row);
     if (settings) differences.push(...settingsDifferences(settings, readSettings(row)));
     if (summary.kind !== kind) differences.push('kind');
-    if (summary.name !== name || (row.name != null && row.name !== name)) differences.push('name');
+    // 新建场景 room_id 为 '0'，两接口名称一致；仍按展示名换算，兼容云端建后自动归属房间的情况。
+    if (summary.name !== name || (row.name != null && row.name !== name && displayName(row, home, name) !== row.name)) differences.push('name');
     if (![true, 1, '1'].includes(row.enable)) differences.push('enabled');
     if (!differences.length) return sceneId;
   });
@@ -619,6 +623,8 @@ async function updateScene(account, args, preview) {
     throw Object.assign(new Error('手动场景已变化或无法安全编辑，请用 scene.get 重新核对。'), { code: 'SCENE_SETTINGS_CHANGED' });
   }
   const edited = applySettings(current.row, args.settings ?? {}, home);
+  // row.name 是展示名（房间页场景带「房间-」前缀），回写前先还原成本名，否则云端会再叠一层前缀。
+  edited.name = name;
   if (args.newName !== undefined) {
     edited.name = args.newName.trim();
     if (!edited.name) throw new Error('场景名称不能为空。');
@@ -639,7 +645,7 @@ async function updateScene(account, args, preview) {
   let differences = [];
   const saved = await readBack(async () => {
     const after = await readScene(account, home, sceneId);
-    differences = [...settingsDifferences(settings, after.settings), ...editDifferences(edited, after.row)];
+    differences = [...settingsDifferences(settings, after.settings), ...editDifferences(edited, after.row, home)];
     if (after.summary.kind !== 'manual') differences.push('kind');
     if (after.summary.name !== edited.name && !differences.includes('name')) differences.push('name');
     if (ackId != null && String(ackId) !== sceneId) differences.push('sceneId');
