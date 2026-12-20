@@ -16,7 +16,7 @@ const original = {
 };
 
 function fixture() {
-  const state = { row: structuredClone(original), kind: 'manual', writes: [] };
+  const state = { row: structuredClone(original), kind: 'manual', writes: [], others: [] };
   const account = {
     getActorUid: async () => '201',
     client: { listHomes: async () => [{ id: target.homeId, uid: 200, roomlist: ['11','12','13'].map(id => ({ id, name: '房间' + id })) }] },
@@ -29,10 +29,16 @@ function fixture() {
         const summary = { scene_id: row.scene_id, name: state.name ?? state.baseName ?? row.name };
         const list = { manual_scene_info_list: [], auto_scene_info_list: [{ scene_id: '90', name: '定时关灯' }] };
         list[state.kind + '_scene_info_list'].push(summary);
+        // 其他房间的同名场景：列表给本名，定义给展示名。
+        for (const other of state.others) list.manual_scene_info_list.push({ scene_id: other.scene_id, name: other.baseName ?? other.name, home_id: target.homeId });
+        // 只出现在列表、定义接口读不到的场景（归属未知）。
+        for (const other of state.listOnly ?? []) list.manual_scene_info_list.push({ scene_id: other.scene_id, name: other.baseName ?? other.name, home_id: target.homeId });
         if (state.ambiguous) list.auto_scene_info_list.push(summary);
         return list;
       }
-      if (path.endsWith('/GetSceneList')) return { data: { scene_info_list: [structuredClone(row)] } };
+      if (path.endsWith('/GetSceneList')) {
+        return { data: { scene_info_list: [structuredClone(row), ...state.others.map(o => structuredClone(o))] } };
+      }
       assert.ok(path.endsWith('/Edit'));
       assert.deepEqual(mode, { mutation: true });
       state.writes.push(structuredClone(body));
@@ -205,6 +211,53 @@ test('room-page scenes are editable and always submit the stored name, never the
   await assert.rejects(update({ ...target, name: current.name, version: current.version, newName: ' 定时关灯 ' }),
     { code: 'DUPLICATE_SCENE' });
   assert.equal(state.writes.length, 2);
+});
+
+// 米家允许同一模板在各房间并存同名场景（展示名不同），本地只在同房间内判重。
+test('same stored names may coexist in different rooms, but not within one room', async () => {
+  const { state, get, update } = fixture();
+  state.row = { ...structuredClone(original), room_id: '11', name: '房间11-灯全关' };
+  state.baseName = '灯全关';
+  // 主卧/次卧已有同名场景（本名相同、归属不同房间）。
+  state.others = [
+    { ...structuredClone(original), scene_id: '82', room_id: '12', name: '房间12-灯全关', baseName: '灯全关' },
+    { ...structuredClone(original), scene_id: '83', room_id: '13', name: '房间13-灯全关', baseName: '灯全关' },
+  ];
+
+  // 跨房间同名：允许，提交体仍是本名。
+  const { name, version } = await get();
+  assert.equal(name, '灯全关');
+  const renamed = await update({ ...target, name, version, newName: '灯全关' });
+  assert.equal(renamed.confirmed, true);
+  assert.equal(renamed.changed, false, '本名未变，无需写入');
+  assert.equal(state.writes.length, 0);
+
+  // 改成另一个名字验证写入体用的是本名。
+  const second = await get();
+  const written = await update({ ...target, name: second.name, version: second.version, newName: '关灯' });
+  assert.equal(written.confirmed, true);
+  assert.equal(state.writes[0].name, '关灯');
+  assert.equal(state.writes[0].room_id, '11');
+
+  // 同房间同名：拒绝。
+  state.writes = [];
+  state.others = [{ ...structuredClone(original), scene_id: '84', room_id: '11', name: '房间11-灯全关', baseName: '灯全关' }];
+  state.row = { ...structuredClone(original), room_id: '11', name: '房间11-关灯' };
+  state.baseName = '关灯';
+  const again = await get();
+  await assert.rejects(update({ ...target, name: again.name, version: again.version, newName: '灯全关' }),
+    { code: 'DUPLICATE_SCENE' });
+  assert.equal(state.writes.length, 0);
+
+  // 列表里有同名场景但定义接口读不到（归属未知）：按冲突处理，不能因读不到就放过。
+  state.others = [];
+  state.listOnly = [{ scene_id: '85', baseName: '未知归属' }];
+  state.row = { ...structuredClone(original), room_id: '11', name: '房间11-关灯' };
+  state.baseName = '关灯';
+  const third = await get();
+  await assert.rejects(update({ ...target, name: third.name, version: third.version, newName: '未知归属' }),
+    { code: 'DUPLICATE_SCENE' });
+  assert.equal(state.writes.length, 0);
 });
 
 test('scenes whose display name cannot be derived from the room stay protected', async () => {

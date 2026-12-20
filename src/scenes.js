@@ -629,7 +629,12 @@ async function updateScene(account, args, preview) {
     edited.name = args.newName.trim();
     if (!edited.name) throw new Error('场景名称不能为空。');
     if (edited.name !== name) {
-      const duplicates = current.scenes.filter(s => s.sceneId !== sceneId && s.name.trim().normalize() === edited.name.normalize());
+      // 云端允许同一模板在各房间并存同名场景（展示名不同），本地只在同房间内判重。
+      // 读不到定义的场景按冲突处理，避免在未知归属时制造歧义。
+      const rows = await definitions(account, home);
+      const ownRoom = String(current.row.room_id ?? '');
+      const duplicates = current.scenes.filter(s => s.sceneId !== sceneId && s.name.trim().normalize() === edited.name.normalize())
+        .filter(s => { const other = rows.get(s.sceneId); return !other || String(other.room_id ?? '') === ownRoom; });
       if (duplicates.length) throw Object.assign(new Error('已有同名场景。'), { code: 'DUPLICATE_SCENE', duplicates });
     }
   }
