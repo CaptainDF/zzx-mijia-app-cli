@@ -10,6 +10,17 @@ const icons = new Map(Object.entries({
   time: 'r_time', device: 'h_device', batch: 'a_batch', automation: 'm_automation', default: '',
 }).map(([key, file]) => [key, file ? directory + file + '.png' : '']));
 
+// 只读导出：供界面按 key 取图标文件名（不含域名，便于本地静态托管）。
+export function iconCatalog() {
+  return Object.fromEntries([...icons].map(([key, url]) => [key, url ? url.slice(url.lastIndexOf('/') + 1) : '']));
+}
+
+// 只读导出：按云端 icon_url 反查预设 key；非预设地址返回 null（可能是自定义上传，不外泄）。
+export function presetIconKey(url) {
+  if (typeof url !== 'string' || !url) return null;
+  return [...icons].find(([, preset]) => preset === url)?.[0] ?? null;
+}
+
 export const settingsSchema = {
   type: 'object', minProperties: 1, additionalProperties: false,
   description: '手动场景设置。修改时省略的字段保留原值。',

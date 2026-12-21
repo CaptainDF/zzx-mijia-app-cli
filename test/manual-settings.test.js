@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { callTool } from '../src/tools.js';
-import { readVoiceAccess } from '../src/manual-settings.js';
+import { readVoiceAccess, iconCatalog, presetIconKey } from '../src/manual-settings.js';
 
 const target = { homeId: '100', sceneId: '81' };
 const voice = { use_title: 0, alias: ['开始看电影'], private: 'hidden' };
@@ -341,4 +341,55 @@ test('scene.get exposes voiceAccess without polluting the writable settings', as
   assert.deepEqual(Object.keys(scene.settings).sort(), ['aliases', 'display', 'enablePush', 'iconKey']);
   const saved = await update({ ...target, name: scene.name, version: scene.version, settings: { aliases: ['主卧晚安'] } });
   assert.equal(saved.confirmed, true);
+});
+
+// 自动化没有 settings，图标只能来自 icon_url；且只认米家预设地址，非预设地址不外泄。
+test('scene.get reports preset icons and never leaks custom icon URLs', async () => {
+  const { state, get } = fixture();
+  const preset = 'https://cnbj1.fds.api.xiaomi.com/scenetemplate/user_scene/x_video.png';
+
+  // 预设图标：给出 iconKey 与原始地址，供界面直接显示。
+  state.row = { ...structuredClone(original), icon_url: preset };
+  let scene = await get();
+  assert.equal(scene.iconKey, 'video');
+  assert.equal(scene.iconUrl, preset);
+
+  // 自定义/私有地址：只报 iconKey 为空，原始地址不出现在返回里。
+  state.row = { ...structuredClone(original), icon_url: 'https://private.example/secret-path/custom.png' };
+  scene = await get();
+  assert.equal(scene.iconKey, undefined);
+  assert.equal(scene.iconUrl, undefined);
+  assert.doesNotMatch(JSON.stringify(scene), /private\.example|secret-path/);
+
+  // 无图标：两个字段都不出现。
+  state.row = { ...structuredClone(original), icon_url: '' };
+  scene = await get();
+  assert.equal(scene.iconKey, undefined);
+  assert.equal(scene.iconUrl, undefined);
+
+  // 自动化同样能拿到图标（自动化没有 settings）。
+  state.kind = 'auto';
+  state.row = { ...structuredClone(original), icon_url: preset };
+  scene = await get();
+  assert.equal(scene.kind, 'automation');
+  assert.equal(scene.settings, undefined, '自动化没有 settings');
+  assert.equal(scene.iconKey, 'video');
+});
+
+test('icon catalog maps keys to filenames and rejects unknown URLs', () => {
+  const catalog = iconCatalog();
+  assert.equal(catalog.video, 'x_video.png');
+  assert.equal(catalog.lighton, 'q_lighton.png');
+  assert.equal(catalog.default, '', 'default 是空图标');
+  // 预设目录是固定的 18 项（17 个图标 + default 空图标）。
+  assert.equal(Object.keys(catalog).length, 18);
+
+  assert.equal(presetIconKey('https://cnbj1.fds.api.xiaomi.com/scenetemplate/user_scene/x_video.png'), 'video');
+  assert.equal(presetIconKey('https://cnbj1.fds.api.xiaomi.com/scenetemplate/user_scene/j_rice.png'), 'rice');
+  // 只认完整地址：同文件名但换了域名不算预设，避免伪造。
+  assert.equal(presetIconKey('https://evil.example/scenetemplate/user_scene/x_video.png'), null);
+  assert.equal(presetIconKey('x_video.png'), null);
+  assert.equal(presetIconKey(''), null);
+  assert.equal(presetIconKey(null), null);
+  assert.equal(presetIconKey(undefined), null);
 });
