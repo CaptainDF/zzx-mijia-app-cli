@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { assertPropertyValue } from './devices.js';
 import { decodeConditions, describeCondition, wireCondition } from './conditions.js';
 import { geekSchemas, geekTools } from './geek.js';
 import { applySettings, displayName, editDifferences, presetIconKey, readSettings, readVoiceAccess, settingsDifferences, settingsSchema } from './manual-settings.js';
-import { compareWith, describePlan, section } from './scene-review.js';
+import { actionGroupDifferences, compareWith, describePlan, section } from './scene-review.js';
 import { readBack, unconfirmed, writeOnce } from './write-confirmation.js';
 
 const service = '/appgateway/miot/appsceneservice/AppSceneService/';
@@ -65,6 +66,18 @@ const automation = {
 
 const manualInput = object({ ...definition, settings: settingsSchema }, ['homeId','name','actions']);
 const automaticInput = object(automation, ['homeId','name','actions','trigger']);
+
+// 编辑现有规则：「保留原条目」按序号引用云端已有项，原样回写。
+// 现有动作可能来自 App 手工创建或厂商指令卡（protocol_type 1 + 原 sa_id），
+// 重新按卡片编译会丢失这些字段，甚至被云端拒绝（-401300020），因此默认保留。
+const keepIndex = what => ({ type: 'integer', minimum: 0, description: `保留当前规则第 N 个${what}（从 0 起，按 scene.get 的顺序），原样保留不重建。` });
+const keepAction = object({ keep: keepIndex('动作步骤'), delaySeconds }, ['keep']);
+const keepTrigger = object({ keep: keepIndex('触发') }, ['keep']);
+const keepCondition = object({ keep: keepIndex('条件'), durationSeconds: { type: 'integer', minimum: 0, maximum: 86400 } }, ['keep']);
+const editableActionRef = { oneOf: [...actionRef.oneOf, keepAction] };
+const editableTrigger = { oneOf: [...trigger.oneOf, keepTrigger] };
+const editableCondition = { oneOf: [condition, keepCondition] };
+
 const updateInput = {
   ...object({
     homeId: id, sceneId: { type: 'string', pattern: '^[1-9][0-9]*$' },
@@ -72,6 +85,27 @@ const updateInput = {
     version: { ...id, description: 'scene.get 返回的当前版本，场景发生变化时需重新核对。' },
     newName: { ...name, description: '仅在改名时提供新名称。' },
     settings: settingsSchema,
+    actions: { type: 'array', items: editableActionRef, minItems: 1, maxItems: 64,
+      description: '完整替换动作步骤（整组替换，不是追加）。默认保留原有步骤时传 { keep: 序号 }。' },
+  }, ['homeId','sceneId','name','version']),
+  minProperties: 5,
+};
+
+// 自动化更新：动作与触发/条件分开，便于只改其中一段。
+const automationUpdateInput = {
+  ...object({
+    homeId: id, sceneId: { type: 'string', pattern: '^[1-9][0-9]*$' },
+    name: { ...id, description: 'scene.get 返回的原名称。' },
+    version: { ...id, description: 'scene.get 返回的当前版本，规则发生变化时需重新核对。' },
+    actions: { type: 'array', items: editableActionRef, minItems: 1, maxItems: 64,
+      description: '完整替换动作步骤（整组替换）。默认保留原有步骤时传 { keep: 序号 }。' },
+    trigger: { anyOf: [editableTrigger, { type: 'array', minItems: 1, maxItems: 64, items: editableTrigger }],
+      description: '完整替换触发（整组替换）。默认保留原有触发时传 { keep: 序号 }。' },
+    conditions: { type: 'array', items: editableCondition, maxItems: 64,
+      description: '完整替换状态条件（整组替换）。默认保留原有条件时传 { keep: 序号 }。' },
+    conditionMode: { enum: ['all', 'any'], default: 'all' },
+    activeWindow: object({ from: at, to: at, weekdays: { type: 'array', minItems: 1, maxItems: 7, uniqueItems: true, items: { type: 'integer', minimum: 0, maximum: 6 } } }, []),
+    timeZone: { type: 'string' },
   }, ['homeId','sceneId','name','version']),
   minProperties: 5,
 };
@@ -80,7 +114,9 @@ export const sceneSchemas = {
   'scene.list': tool('List manual scenes, automations and voice scenes in this home.', object({ homeId: id })),
   'scene.get': tool('读取场景规则和启用状态。可编辑的手动场景另返回 settings 和 version，供 scene.update 使用；另返回只读的 voiceAccess（哪些小爱音箱被排除触发）与 iconUrl（原始图标地址），均不要回传给 scene.update。', object({ homeId: id, sceneId: id })),
   'scene.update.preview': tool('只读预览现有手动场景的属性变更。参数与 scene.update 相同。', updateInput),
-  'scene.update': tool('按原 ID 修改手动场景名称、全屋和房间页、小爱别名、执行结果通知或图标。先用 scene.get 读取原名称和版本，提供 newName 或 settings，保存后回读。', updateInput),
+  'scene.update': tool('按原 ID 修改手动场景名称、全屋和房间页、小爱别名、执行结果通知、图标或动作步骤。先用 scene.get 读取原名称和版本，提供 newName、settings 或 actions，保存后回读。', updateInput),
+  'automation.update.preview': tool('只读预览现有自动化的触发、条件、动作、生效时段变更。参数与 automation.update 相同。', automationUpdateInput),
+  'automation.update': tool('按原 ID 修改现有自动化的触发、条件、动作或生效时段。先用 scene.get 读取原名称和版本，保存后回读。省略的段保持原样。', automationUpdateInput),
   'scene.cards': tool('读取设备可用的触发、状态条件和动作卡，返回创建规则所需的 cardId。', object({ homeId: id, did: id })),
   'scene.preview': tool('只读预览手动场景的设置、设备、动作、延时和重复项。参数与 scene.create 相同。', manualInput),
   'automation.preview': tool('只读预览自动化的触发、条件、动作、否则分支、生效时段和重复项。参数与 automation.create 相同。', automaticInput),
@@ -174,12 +210,14 @@ async function readScene(account, home, sceneId) {
   if (!row) throw new Error('Scene definition unavailable in the selected home.');
   const [summary] = matches;
   const settings = summary.kind === 'manual' ? readSettings(row) : null;
-  const actions = settings && section(row.scene_action)?.actions;
+  const actions = section(row.scene_action)?.actions;
   // 存储本名以列表接口为准；GetSceneList 的 name 是按所属房间拼出的展示名，
   // 还原不出（房间已删除等）说明定义与列表对不上，按不可编辑处理。
   const shown = displayName(row, home, summary.name);
+  // 自动化没有 settings，但同样需要版本保护：动作非空 + 名称对得上 + 归属正确即可编辑。
   const editable = Array.isArray(actions) && actions.length > 0 && /^[1-9]\d*$/.test(sceneId) && shown === row.name &&
-    (row.owner_uid == null || String(row.owner_uid) === home.ownerUid);
+    (row.owner_uid == null || String(row.owner_uid) === home.ownerUid) &&
+    (summary.kind !== 'manual' || Boolean(settings));
   const version = editable ? createHash('sha256').update(JSON.stringify([home.homeId, home.ownerUid, row])).digest('base64url') : undefined;
   return { scenes, summary, row, settings, version };
 }
@@ -200,7 +238,9 @@ async function getScene(account, { homeId, sceneId }) {
   // 图标只认米家预设目录内的地址（只读）：自动化没有 settings，只能从这里拿图标。
   // 非预设地址（自定义上传等）可能带私有路径，不原样外泄，iconUrl 留空由界面回退显示。
   const iconKey = presetIconKey(row.icon_url);
-  return { ...summary, ...(settings ? { settings, version } : {}), ...(voiceAccess ? { voiceAccess } : {}),
+  // version 对手动场景与自动化都提供：两者都需要「原 ID + 原名称 + 原版本」才能安全改写。
+  return { ...summary, ...(version ? { version } : {}), ...(settings ? { settings } : {}),
+    ...(voiceAccess ? { voiceAccess } : {}),
     ...(iconKey ? { iconKey, iconUrl: row.icon_url } : {}),
     ...(row.enable != null ? { enabled: row.enable === true || row.enable === 1 || row.enable === '1' } : {}), definition };
 }
@@ -503,6 +543,80 @@ function timeWindow({ from, to, weekdays } = {}, timeZone) {
   return { from: cron(from, days), to: cron(to, '*'), filter: '', extra: '', time_zone: timeZone };
 }
 
+// ── 编辑现有规则：按序号保留云端已有条目 ──────────────────────────────
+// 现有动作可能来自 App 手工创建或厂商指令卡（protocol_type 1 + 原 sa_id）。
+// 重新按卡片编译会丢掉这些字段，甚至被云端拒绝（-401300020），因此默认原样保留。
+const ALL_DAY_CRON = '0 0 0 * * * *';
+const encodeLike = (raw, value) => typeof raw === 'string' ? JSON.stringify(value) : value;
+
+function keepActionItem(existing, ref) {
+  const item = existing[ref.keep];
+  if (!item) throw new Error(`要保留的动作序号 ${ref.keep} 不存在，请重新读取 scene.get。`);
+  const cloned = structuredClone(item);
+  if (ref.delaySeconds !== undefined) {
+    const payload = section(cloned.payload_json);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('该动作无法修改延时。');
+    payload.delay_time = actionDelay(ref);
+    cloned.payload_json = encodeLike(item.payload_json, payload);
+  }
+  return cloned;
+}
+
+function keepEventItem(existing, ref, label) {
+  const item = existing[ref.keep];
+  if (!item) throw new Error(`要保留的${label}序号 ${ref.keep} 不存在，请重新读取 scene.get。`);
+  const cloned = structuredClone(item);
+  if (ref.durationSeconds !== undefined) {
+    if (!Number.isInteger(ref.durationSeconds) || ref.durationSeconds < 0 || ref.durationSeconds > 86400) {
+      throw new Error('持续时间必须是 0–86400 的整数秒。');
+    }
+    cloned.duration = ref.durationSeconds;
+  }
+  return cloned;
+}
+
+// 只为「新加的条目」读卡片目录；keep / sceneId / roomLight 不需要。
+async function loadCatalogs(account, home, refs) {
+  const ids = new Set((refs ?? [])
+    .filter(ref => ref && !Object.hasOwn(ref, 'keep') && !Object.hasOwn(ref, 'sceneId') && !Object.hasOwn(ref, 'roomLight') && ref.did)
+    .map(ref => ref.did));
+  const catalogs = new Map();
+  for (const did of ids) {
+    const catalog = await catalogue(account, home, did);
+    catalogs.set(did, catalog);
+    if (!catalogs.has(catalog.device.did)) catalogs.set(catalog.device.did, catalog);
+    const panelDid = String(catalog.device.did).replace(/\.s\d+$/, '');
+    if (!catalogs.has(panelDid)) catalogs.set(panelDid, catalog);
+  }
+  return catalogs;
+}
+
+function buildActionList(refs, { existing, catalogs, scenes, home }) {
+  const used = new Set();
+  return refs.map((ref, index) => {
+    let item;
+    if (Object.hasOwn(ref, 'keep')) {
+      if (used.has(ref.keep)) throw new Error('同一个动作步骤不能保留两次。');
+      used.add(ref.keep);
+      item = keepActionItem(existing, ref);
+    } else if (Object.hasOwn(ref, 'sceneId')) item = sceneCall(ref, index, scenes);
+    else if (Object.hasOwn(ref, 'roomLight')) item = wireRoomLight(ref, index, home);
+    else item = wireAction(catalogs.get(ref.did), ref, index, home.ownerUid);
+    // 顺序以提交顺序为准；保留项的 id / group_id / sa_id 一律不动。
+    return { ...item, order: index + 1 };
+  });
+}
+
+function buildEventList(refs, existing, label, compile) {
+  const used = new Set();
+  return refs.map((ref, index) => {
+    if (!Object.hasOwn(ref, 'keep')) return { ...compile(ref, index), order: index + 1 };
+    if (used.has(ref.keep)) throw new Error(`同一个${label}不能保留两次。`);
+    used.add(ref.keep);
+    return { ...keepEventItem(existing, ref, label), order: index + 1 };
+  });
+}
+
 async function findDuplicates(account, { home, scenes, kind, body, compare }) {
   const conflicts = scenes.filter(scene => scene.name.trim().normalize() === body.name.normalize());
   if (conflicts.length) return conflicts.map(scene => ({ ...scene, reason: 'name' }));
@@ -625,6 +739,10 @@ async function updateScene(account, args, preview) {
   const { homeId, sceneId, name, version } = args;
   const home = await resolveHome(account, homeId);
   const current = await readScene(account, home, sceneId);
+  // scene.update 只改手动场景；自动化走 automation.update（触发/条件/动作语义不同）。
+  if (current.summary.kind !== 'manual') {
+    throw Object.assign(new Error('只能编辑手动场景；自动化请用 automation.update。'), { code: 'INVALID' });
+  }
   if (!current.version || version !== current.version || current.summary.name !== name) {
     throw Object.assign(new Error('手动场景已变化或无法安全编辑，请用 scene.get 重新核对。'), { code: 'SCENE_SETTINGS_CHANGED' });
   }
@@ -644,11 +762,27 @@ async function updateScene(account, args, preview) {
       if (duplicates.length) throw Object.assign(new Error('已有同名场景。'), { code: 'DUPLICATE_SCENE', duplicates });
     }
   }
+  // 动作步骤整组替换：keep 引用云端原条目，其余按卡片重新编译。
+  const actionChanged = Array.isArray(args.actions);
+  if (actionChanged) {
+    const existing = section(current.row.scene_action)?.actions ?? [];
+    const catalogs = await loadCatalogs(account, home, args.actions);
+    const scenes = await listScenes(account, home);
+    const items = buildActionList(args.actions, { existing, catalogs, scenes, home });
+    // mode / group_id 是 App 的分组语义，重建时不动：只在原组上替换 actions 内容。
+    const group = section(current.row.scene_action) ?? {};
+    edited.scene_action = encodeLike(current.row.scene_action, { ...group, actions: items });
+  }
   const settings = readSettings(edited);
   const changes = settingsDifferences(settings, current.settings);
   if (edited.name !== name) changes.push('name');
+  if (actionChanged && actionGroupDifferences(edited.scene_action, current.row.scene_action).length) changes.push('actions');
   const target = { homeId, sceneId, kind: 'manual', name: edited.name };
-  if (preview) return { ...target, status: 'preview', before: { name, settings: current.settings }, settings, changes };
+  if (preview) {
+    const before = section(current.row.scene_action)?.actions ?? [];
+    return { ...target, status: 'preview', before: { name, settings: current.settings, actions: before },
+      settings, changes, ...(actionChanged ? { actions: section(edited.scene_action)?.actions ?? [] } : {}) };
+  }
   if (!changes.length) return { ...target, status: 'confirmed', confirmed: true, changed: false, settings, version };
 
   const ack = await sendEdit(account, home, edited);
@@ -656,7 +790,9 @@ async function updateScene(account, args, preview) {
   let differences = [];
   const saved = await readBack(async () => {
     const after = await readScene(account, home, sceneId);
-    differences = [...settingsDifferences(settings, after.settings), ...editDifferences(edited, after.row, home)];
+    differences = [...settingsDifferences(settings, after.settings),
+      ...editDifferences(edited, after.row, home, actionChanged ? ['scene_action'] : [])];
+    if (actionChanged) differences.push(...actionGroupDifferences(edited.scene_action, after.row.scene_action));
     if (after.summary.kind !== 'manual') differences.push('kind');
     if (after.summary.name !== edited.name && !differences.includes('name')) differences.push('name');
     if (ackId != null && String(ackId) !== sceneId) differences.push('sceneId');
@@ -687,10 +823,120 @@ function createScene(account, args, automatic) {
   return withSceneWrite(args.homeId, async () => submitScene(account, await prepareScene(account, args, automatic)));
 }
 
+// 修改已有自动化：触发、条件、动作、生效时段可分别替换，省略的段保持原样。
+// 现有条目用 { keep: 序号 } 原样保留，其余按卡片重新编译。
+async function updateAutomation(account, args, preview) {
+  const { homeId, sceneId, name, version } = args;
+  const home = await resolveHome(account, homeId);
+  const current = await readScene(account, home, sceneId);
+  if (current.summary.kind !== 'automation') throw new Error('只能编辑自动化。');
+  if (!current.version || version !== current.version || current.summary.name !== name) {
+    throw Object.assign(new Error('自动化已变化或无法安全编辑，请用 scene.get 重新核对。'), { code: 'SCENE_SETTINGS_CHANGED' });
+  }
+  const timeZone = args.timeZone ?? current.row.timewindow?.time_zone ?? 'Asia/Shanghai';
+  new Intl.DateTimeFormat('en', { timeZone });
+  const row = current.row;
+  const existingActions = section(row.scene_action)?.actions ?? [];
+  const existingTriggers = section(row.scene_trigger)?.triggers ?? [];
+  const existingConditions = section(row.scene_condition)?.conditions ?? [];
+  const triggerRefs = args.trigger === undefined ? null : (Array.isArray(args.trigger) ? args.trigger : [args.trigger]);
+  const conditionRefs = args.conditions ?? null;
+
+  const catalogs = await loadCatalogs(account, home, [
+    ...(args.actions ?? []), ...(triggerRefs ?? []), ...(conditionRefs ?? []),
+  ]);
+  const scenes = args.actions?.some(ref => Object.hasOwn(ref, 'sceneId')) ? await listScenes(account, home) : [];
+
+  const edited = { ...row, app_version: 19, edit_from: 1, value_format: 1 };
+  // 展示名还原成本名，避免云端再叠一层房间前缀。
+  edited.name = name;
+  const changes = [];
+
+  if (args.actions !== undefined) {
+    const items = buildActionList(args.actions, { existing: existingActions, catalogs, scenes, home });
+    const group = section(row.scene_action) ?? {};
+    edited.scene_action = encodeLike(row.scene_action, { ...group, actions: items });
+    if (actionGroupDifferences(edited.scene_action, row.scene_action).length) changes.push('actions');
+  }
+  if (triggerRefs) {
+    const items = buildEventList(triggerRefs, existingTriggers, '触发', (ref, index) => wireTrigger(ref, catalogs, timeZone));
+    const group = section(row.scene_trigger) ?? {};
+    // 多条触发时 express 表示「任一」；单条无此语义，统一按现有值保留。
+    const express = items.length > 1 ? (group.express ?? 1) : group.express;
+    edited.scene_trigger = encodeLike(row.scene_trigger, { ...group, express, triggers: items });
+    if (!isSameSection(edited.scene_trigger, row.scene_trigger)) changes.push('trigger');
+  }
+  if (conditionRefs) {
+    const items = buildEventList(conditionRefs, existingConditions, '条件', (ref, index) => {
+      const catalogue = catalogs.get(ref.did);
+      const card = catalogue?.conditions.get(ref.cardId);
+      if (!card) throw new Error('状态条件卡已变化，请重新读取 scene.cards。');
+      return wireCondition(card, catalogue.device, ref, index);
+    });
+    const group = section(row.scene_condition) ?? {};
+    const express = args.conditionMode ? (args.conditionMode === 'any' ? 1 : 0) : (group.express ?? 0);
+    edited.scene_condition = encodeLike(row.scene_condition, { ...group, express, conditions: items });
+    if (!isSameSection(edited.scene_condition, row.scene_condition)) changes.push('conditions');
+  }
+  if (args.activeWindow !== undefined) {
+    const next = args.activeWindow === null
+      ? { from: ALL_DAY_CRON, to: ALL_DAY_CRON, filter: '', extra: '', time_zone: timeZone }
+      : timeWindow(args.activeWindow, timeZone);
+    edited.timewindow = encodeLike(row.timewindow, next);
+    if (!isSameSection(edited.timewindow, row.timewindow)) changes.push('activeWindow');
+  }
+
+  const target = { homeId, sceneId, kind: 'automation', name };
+  if (preview) {
+    return { ...target, status: 'preview', changes,
+      before: { triggers: existingTriggers, conditions: existingConditions, actions: existingActions,
+        activeWindow: section(row.timewindow) ?? null },
+      after: { triggers: section(edited.scene_trigger)?.triggers ?? [], conditions: section(edited.scene_condition)?.conditions ?? [],
+        actions: section(edited.scene_action)?.actions ?? [], activeWindow: section(edited.timewindow) ?? null } };
+  }
+  if (!changes.length) return { ...target, status: 'confirmed', confirmed: true, changed: false, version };
+
+  const ack = await sendEdit(account, home, edited);
+  const ackId = ack?.scene_id ?? ack?.data?.scene_id;
+  let differences = [];
+  const saved = await readBack(async () => {
+    const after = await readScene(account, home, sceneId);
+    const skip = [];
+    for (const [field, key] of [['scene_action', 'actions'], ['scene_trigger', 'trigger'], ['scene_condition', 'conditions'], ['timewindow', 'activeWindow']]) {
+      if (!changes.includes(key)) continue;
+      if (field === 'scene_action') { differences.push(...actionGroupDifferences(edited.scene_action, after.row.scene_action)); continue; }
+      if (!isSameSection(edited[field], after.row[field])) differences.push(key);
+    }
+    differences.push(...editDifferences(edited, after.row, home, skip));
+    if (after.summary.kind !== 'automation') differences.push('kind');
+    if (after.summary.name !== name && displayName(after.row, home, name) !== after.row.name) differences.push('name');
+    if (ackId != null && String(ackId) !== sceneId) differences.push('sceneId');
+    if (after.version && !differences.length) return after;
+  });
+  if (saved) return { ...target, status: 'confirmed', confirmed: true, changed: true, readback: 'matched', version: saved.version };
+  if (ack == null) throw unconfirmed('未能确认修改结果，请用 scene.get 核对原自动化，勿重复修改。');
+  return { ...target, status: 'accepted', confirmed: false, readback: differences.length ? 'mismatch' : 'unavailable',
+    differences, message: '尚未确认修改结果，请用 scene.get 核对原自动化，勿重复修改。' };
+}
+
+// 触发/条件/时段按行为语义比较：云端会重排 id / order / sc_id，逐字段深比较会误判。
+function isSameSection(expected, actual) {
+  const left = section(expected), right = section(actual);
+  const normalize = value => {
+    if (value == null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(normalize);
+    const { id, order, ...rest } = value;
+    return Object.fromEntries(Object.entries(rest).map(([key, item]) => [key, normalize(item)]));
+  };
+  return isDeepStrictEqual(normalize(left), normalize(right));
+}
+
 export const sceneTools = {
   'scene.get': getScene,
   'scene.update.preview': (account, args) => updateScene(account, args, true),
   'scene.update': (account, args) => withSceneWrite(args.homeId, () => updateScene(account, args, false)),
+  'automation.update.preview': (account, args) => updateAutomation(account, args, true),
+  'automation.update': (account, args) => withSceneWrite(args.homeId, () => updateAutomation(account, args, false)),
   'scene.list': async (account, { homeId }) => listScenes(account, await resolveHome(account, homeId)),
   'scene.cards': async (account, { homeId, did }) => {
     const { actions, triggers, conditions } = await catalogue(account, await resolveHome(account, homeId), did);

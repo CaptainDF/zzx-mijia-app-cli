@@ -55,6 +55,15 @@ function actionGroup(raw) {
   return { actions: group.actions.map(actionKey).sort((a, b) => a.order - b.order) };
 }
 
+// 只读导出：按行为语义比较两段动作列表是否一致。
+// 云端会重排 id / group_id / sa_id / order，逐字段深比较会把「原样保留」误判成不一致。
+export function actionGroupDifferences(expected, actual) {
+  const left = actionGroup(expected), right = actionGroup(actual);
+  if (left === null && right === null) return [];
+  if (left === null || right === null) return ['scene_action'];
+  return isDeepStrictEqual(left, right) ? [] : ['scene_action'];
+}
+
 // 缺省/空时段与“全天”cron 等价；App 旧数据里 cron 可能带尾随空格，比较前先归一化。
 const ALL_DAY = '0 0 0 * * * *';
 function activeWindowKey(window) {

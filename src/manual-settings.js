@@ -148,10 +148,12 @@ export function settingsDifferences(expected, current) {
 // Existing scenes can contain actions and trigger extensions outside our card catalogue.
 // Compare the full saved sections, including use_title and unknown fields.
 // 本名存于 GetSimpleSceneList；GetSceneList 的 name 是按所属房间拼出的展示名，两者按 displayName 换算。
-export function editDifferences(edited, actual, home) {
+// skip：交由调用方按语义比对的段（动作列表含云端生成的 id/group_id/sa_id，逐字段深比较会误判）。
+export function editDifferences(edited, actual, home, skip = []) {
   const differences = ['enable','enable_consist','room_id','icon_url'].filter(key => edited[key] !== actual[key]);
   if (edited.name !== actual.name && displayName(actual, home, edited.name) !== actual.name) differences.push('name');
   for (const key of ['scene_action','scene_else_action','scene_condition','scene_trigger','timewindow']) {
+    if (skip.includes(key)) continue;
     if (edited[key] === actual[key]) continue;
     if (!isDeepStrictEqual(section(edited[key]), section(actual[key]))) differences.push(key);
   }
