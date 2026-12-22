@@ -71,7 +71,25 @@ const automaticInput = object(automation, ['homeId','name','actions','trigger'])
 // 现有动作可能来自 App 手工创建或厂商指令卡（protocol_type 1 + 原 sa_id），
 // 重新按卡片编译会丢失这些字段，甚至被云端拒绝（-401300020），因此默认保留。
 const keepIndex = what => ({ type: 'integer', minimum: 0, description: `保留当前规则第 N 个${what}（从 0 起，按 scene.get 的顺序），原样保留不重建。` });
-const keepAction = object({ keep: keepIndex('动作步骤'), delaySeconds }, ['keep']);
+const keepAction = object({
+  keep: keepIndex('动作步骤'),
+  delaySeconds,
+  // 原地改取值：不重建动作，只改已落库结构里的字段。
+  // App 手工写的 set_properties 在卡片目录里没有对应卡片，删掉重加走不通，只能原地改。
+  value: { description: '改写 set_properties 的目标值（开/关或数值）。仅适用于标准属性动作。' },
+  // 改房间灯组：换房间、换开/关方向、增减排除通道。
+  roomLight: {
+    type: 'object', additionalProperties: false,
+    description: '改写房间灯组动作：省略的字段保持原值。',
+    properties: {
+      roomId: { ...id, description: '房间 ID，来自 home.list。' },
+      command: { enum: ['close', 'open'] },
+      excludeDids: { type: 'array', items: id, maxItems: 64, description: '整组替换排除列表。' },
+    },
+  },
+  // 改调用场景的目标。
+  sceneId: { ...id, description: '改写被调用的手动场景 ID。' },
+}, ['keep']);
 const keepTrigger = object({ keep: keepIndex('触发') }, ['keep']);
 const keepCondition = object({ keep: keepIndex('条件'), durationSeconds: { type: 'integer', minimum: 0, maximum: 86400 } }, ['keep']);
 const editableActionRef = { oneOf: [...actionRef.oneOf, keepAction] };
@@ -549,16 +567,72 @@ function timeWindow({ from, to, weekdays } = {}, timeZone) {
 const ALL_DAY_CRON = '0 0 0 * * * *';
 const encodeLike = (raw, value) => typeof raw === 'string' ? JSON.stringify(value) : value;
 
-function keepActionItem(existing, ref) {
+// keep 条目允许原地改写：延时、取值、房间灯组、调用目标。
+// 不重建动作，所以厂商指令卡（protocol_type 1 + 原 sa_id）也不会丢字段。
+function keepActionItem(existing, ref, home, scenes) {
   const item = existing[ref.keep];
   if (!item) throw new Error(`要保留的动作序号 ${ref.keep} 不存在，请重新读取 scene.get。`);
   const cloned = structuredClone(item);
-  if (ref.delaySeconds !== undefined) {
-    const payload = section(cloned.payload_json);
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('该动作无法修改延时。');
-    payload.delay_time = actionDelay(ref);
-    cloned.payload_json = encodeLike(item.payload_json, payload);
+  const payload = section(cloned.payload_json);
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('该动作无法修改。');
+
+  if (ref.delaySeconds !== undefined) payload.delay_time = actionDelay(ref);
+
+  if (ref.value !== undefined) {
+    // 标准属性动作：value 是单元素数组 [{did, siid, piid, value}]。
+    if (payload.command !== 'set_properties' || !Array.isArray(payload.value) || payload.value.length !== 1) {
+      throw new Error('只有标准属性动作（set_properties）可以改取值；厂商指令卡请删除后重新添加。');
+    }
+    const slot = payload.value[0];
+    if (!slot || typeof slot !== 'object') throw new Error('该动作的取值结构异常，无法修改。');
+    slot.value = ref.value;
   }
+
+  if (ref.roomLight !== undefined) {
+    const current = payload.value;
+    if (payload.command !== 'special_command' || !current || typeof current !== 'object' || Array.isArray(current)) {
+      throw new Error('只有房间灯组动作可以改房间、方向或排除列表。');
+    }
+    const { roomId, command, excludeDids } = ref.roomLight;
+    if (roomId !== undefined) {
+      const room = (home.rooms || []).find(entry => String(entry.id) === String(roomId));
+      if (!room) throw new Error('请从 home.list 选择当前家庭的有效房间。');
+      current.room_id = Number(roomId);
+      // 换房间后排除列表必须来自新房间，交给 wireRoomLight 的同一套校验。
+      const channels = new Set((room.dids || []).map(String));
+      const next = excludeDids !== undefined ? [...new Set(excludeDids.map(String))] : (current.filter_dids ?? []).map(String);
+      if (next.some(did => !channels.has(did))) throw new Error('排除列表必须来自该房间下的通道。');
+      current.filter_dids = next;
+    } else if (excludeDids !== undefined) {
+      const room = (home.rooms || []).find(entry => String(entry.id) === String(current.room_id));
+      const channels = new Set((room?.dids || []).map(String));
+      const next = [...new Set(excludeDids.map(String))];
+      if (next.some(did => !channels.has(did))) throw new Error('排除列表必须来自该房间下的通道。');
+      current.filter_dids = next;
+    }
+    if (command !== undefined) {
+      if (!['open', 'close'].includes(command)) throw new Error('房间灯组动作只支持 open 或 close。');
+      current.command_type = command === 'open' ? 'light-open' : 'light-close';
+    }
+    // 房间灯组的显示名跟随房间与方向，避免名实不符。
+    const room = (home.rooms || []).find(entry => String(entry.id) === String(current.room_id));
+    if (room) {
+      payload.device_name = `${room.name}照明（灯光和开关）`;
+      cloned.name = current.command_type === 'light-open' ? '打开' : '关闭';
+    }
+  }
+
+  if (ref.sceneId !== undefined) {
+    if (!payload.scene_id) throw new Error('只有调用场景动作可以改调用目标。');
+    const matches = scenes.filter(scene => scene.sceneId === ref.sceneId);
+    if (matches.length !== 1 || matches[0].kind !== 'manual') {
+      throw new Error('请选择本家庭现有的手动场景。');
+    }
+    payload.scene_id = ref.sceneId;
+    cloned.name = matches[0].name;
+  }
+
+  cloned.payload_json = encodeLike(item.payload_json, payload);
   return cloned;
 }
 
@@ -598,7 +672,7 @@ function buildActionList(refs, { existing, catalogs, scenes, home }) {
     if (Object.hasOwn(ref, 'keep')) {
       if (used.has(ref.keep)) throw new Error('同一个动作步骤不能保留两次。');
       used.add(ref.keep);
-      item = keepActionItem(existing, ref);
+      item = keepActionItem(existing, ref, home, scenes);
     } else if (Object.hasOwn(ref, 'sceneId')) item = sceneCall(ref, index, scenes);
     else if (Object.hasOwn(ref, 'roomLight')) item = wireRoomLight(ref, index, home);
     else item = wireAction(catalogs.get(ref.did), ref, index, home.ownerUid);
@@ -845,7 +919,10 @@ async function updateAutomation(account, args, preview) {
   const catalogs = await loadCatalogs(account, home, [
     ...(args.actions ?? []), ...(triggerRefs ?? []), ...(conditionRefs ?? []),
   ]);
-  const scenes = args.actions?.some(ref => Object.hasOwn(ref, 'sceneId')) ? await listScenes(account, home) : [];
+  // 场景列表在两种情况下需要：新建调用场景动作，或原地改写调用目标。
+  const needsScenes = (args.actions ?? []).some(ref => Object.hasOwn(ref, 'sceneId')
+    || (Object.hasOwn(ref, 'keep') && ref.sceneId !== undefined));
+  const scenes = needsScenes ? await listScenes(account, home) : [];
 
   const edited = { ...row, app_version: 19, edit_from: 1, value_format: 1 };
   // 展示名还原成本名，避免云端再叠一层房间前缀。

@@ -194,3 +194,34 @@ test('automation.update refuses manual scenes', async () => {
   const { call, base } = fixture('manual');
   await assert.rejects(call('automation.update', { ...(await base()), actions: [{ keep: 0 }] }), /只能编辑自动化/);
 });
+
+test('scene.update can change a kept property action value in place', async () => {
+  const { state, call, base } = fixture('manual');
+  // actionProperty 是标准 set_properties（value 为单元素数组），可原地改取值。
+  const saved = await call('scene.update', { ...(await base()), actions: [{ keep: 0 }, { keep: 1, value: true }, { keep: 2 }] });
+  assert.equal(saved.confirmed, true);
+  const list = actions(state.writes[0]);
+  // 第 2 步（index 1）的取值由 false 改为 true，其余结构不动。
+  assert.equal(list[1].payload_json.value[0].value, true);
+  assert.equal(list[1].payload_json.value[0].siid, 2);
+  assert.equal(list[1].payload_json.value[0].piid, 1);
+  assert.equal(list[1].sa_id, 79635, 'sa_id 不应变化');
+});
+
+test('scene.update refuses to change the value of a vendor card', async () => {
+  const { state, call, base } = fixture('manual');
+  await assert.rejects(
+    call('scene.update', { ...(await base()), actions: [{ keep: 0 }, { keep: 1 }, { keep: 2, value: true }] }),
+    /厂商指令卡请删除后重新添加/);
+  assert.equal(state.writes.length, 0);
+});
+
+test('scene.update can change the delay of any kept step', async () => {
+  const { state, call, base } = fixture('manual');
+  await call('scene.update', { ...(await base()), actions: [{ keep: 0, delaySeconds: 3 }, { keep: 1 }, { keep: 2, delaySeconds: 7 }] });
+  const list = actions(state.writes[0]);
+  assert.equal(list[0].payload_json.delay_time, 3);
+  assert.equal(list[2].payload_json.delay_time, 7);
+  // 厂商卡改延时不影响其指令内容。
+  assert.deepEqual(list[2].payload_json.value, ['channel_1', 'on']);
+});
